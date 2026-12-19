@@ -489,6 +489,10 @@ inline DigestDB build_digest_db(
                     }
                 }
             }
+            if (tryptic_digest && n <= static_cast<size_t>(max_len)) {
+                uint8_t n_int = static_cast<uint8_t>(std::min<size_t>(254, cuts.size() >= 2 ? cuts.size() - 2 : 0));
+                add_occ(0, n, n_int);
+            }
         }
     }
 

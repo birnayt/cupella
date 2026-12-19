@@ -444,22 +444,35 @@ inline SpectraRun read_mgf(const std::string& path) {
     run.offsets.push_back(0);
     std::string line;
     bool in_ions = false;
+    bool has_pepmass = false;
     int32_t cur_scan = 0;
     float cur_rt = 0.0f;
     double cur_mz = 0.0;
     int32_t cur_z = 0;
     std::vector<std::pair<double, float>> peaks;
+    size_t line_no = 0;
     while (std::getline(ifs, line)) {
+        ++line_no;
         if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.empty() || line[0] == '#') continue;
-        if (line == "BEGIN IONS") {
-            if (in_ions) throw std::runtime_error("Nested BEGIN IONS in MGF");
+        size_t first = 0;
+        while (first < line.size() && (line[first] == ' ' || line[first] == '\t')) ++first;
+        size_t last = line.size();
+        while (last > first && (line[last - 1] == ' ' || line[last - 1] == '\t')) --last;
+        if (first == last) continue;
+        std::string_view sv(line.data() + first, last - first);
+        if (sv[0] == '#') continue;
+        if (sv == "BEGIN IONS") {
+            if (in_ions) throw std::runtime_error("Nested BEGIN IONS in MGF at line " + std::to_string(line_no));
             in_ions = true;
+            has_pepmass = false;
             ++cur_scan;
             cur_rt = 0.0f; cur_mz = 0.0; cur_z = 0;
             peaks.clear();
-        } else if (line == "END IONS") {
-            if (!in_ions) throw std::runtime_error("Unexpected END IONS in MGF");
+        } else if (sv == "END IONS") {
+            if (!in_ions) throw std::runtime_error("Unexpected END IONS in MGF at line " + std::to_string(line_no));
+            if (!has_pepmass) {
+                throw std::runtime_error("MGF spectrum missing required PEPMASS= before END IONS at line " + std::to_string(line_no));
+            }
             in_ions = false;
             std::sort(peaks.begin(), peaks.end(), [](const auto& a, const auto& b) {
                 return a.first < b.first || (a.first == b.first && a.second < b.second);
@@ -479,23 +492,86 @@ inline SpectraRun read_mgf(const std::string& path) {
             run.precursor_charge.push_back(cur_z);
             ++run.n_spectra;
         } else if (in_ions) {
-            if (line.rfind("PEPMASS=", 0) == 0) {
-                cur_mz = detail::parse_double(std::string_view(line).substr(8), 0.0);
-            } else if (line.rfind("RTINSECONDS=", 0) == 0) {
-                cur_rt = static_cast<float>(detail::parse_double(std::string_view(line).substr(12), 0.0) / 60.0);
-            } else if (line.rfind("CHARGE=", 0) == 0) {
-                cur_z = detail::parse_int(std::string_view(line).substr(7), 0);
-            } else if (line.rfind("SCANS=", 0) == 0) {
-                cur_scan = detail::parse_int(std::string_view(line).substr(6), cur_scan);
-            } else if (std::isdigit(static_cast<unsigned char>(line[0]))) {
+            if (sv.rfind("PEPMASS=", 0) == 0) {
+                const char* p = line.c_str() + first + 8;
+                const char* lim = line.c_str() + last;
+                while (p < lim && (*p == ' ' || *p == '\t')) ++p;
+                if (p + 1 < lim && p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+                    throw std::runtime_error("Hex PEPMASS not allowed in MGF at line " + std::to_string(line_no));
+                }
                 char* end1 = nullptr;
-                double m = std::strtod(line.c_str(), &end1);
-                if (end1 != line.c_str()) {
-                    char* end2 = nullptr;
-                    double inten = std::strtod(end1, &end2);
-                    if (end2 != end1 && std::isfinite(m) && m > 0.0 && std::isfinite(inten) && inten > 0.0) {
-                        peaks.emplace_back(m, static_cast<float>(inten));
+                double mz_val = std::strtod(p, &end1);
+                if (end1 == p || end1 > lim || !std::isfinite(mz_val) || mz_val <= 0.0) {
+                    throw std::runtime_error("Invalid PEPMASS in MGF at line " + std::to_string(line_no));
+                }
+                if (end1 < lim) {
+                    if (*end1 != ' ' && *end1 != '\t') {
+                        throw std::runtime_error("Invalid PEPMASS in MGF at line " + std::to_string(line_no));
                     }
+                    const char* p2 = end1;
+                    while (p2 < lim && (*p2 == ' ' || *p2 == '\t')) ++p2;
+                    if (p2 < lim) {
+                        char* end2 = nullptr;
+                        double pi_val = std::strtod(p2, &end2);
+                        if (end2 == p2 || end2 > lim || !std::isfinite(pi_val) || pi_val < 0.0) {
+                            throw std::runtime_error("Invalid PEPMASS intensity in MGF at line " + std::to_string(line_no));
+                        }
+                        if (end2 < lim && *end2 != ' ' && *end2 != '\t') {
+                            throw std::runtime_error("Invalid PEPMASS trailing token in MGF at line " + std::to_string(line_no));
+                        }
+                    }
+                }
+                cur_mz = mz_val;
+                has_pepmass = true;
+            } else if (sv.rfind("RTINSECONDS=", 0) == 0) {
+                cur_rt = static_cast<float>(detail::parse_double(sv.substr(12), 0.0) / 60.0);
+            } else if (sv.rfind("CHARGE=", 0) == 0) {
+                cur_z = detail::parse_int(sv.substr(7), 0);
+            } else if (sv.rfind("SCANS=", 0) == 0) {
+                cur_scan = detail::parse_int(sv.substr(6), cur_scan);
+            } else {
+                size_t eq = sv.find('=');
+                bool is_kv = (eq != std::string_view::npos && eq > 0);
+                for (size_t i = 0; i < eq && is_kv; ++i) {
+                    if (std::isspace(static_cast<unsigned char>(sv[i]))) is_kv = false;
+                }
+                if (is_kv) {
+                    continue; // Valid metadata line (TITLE=, SEQ=, COM=, RAWSCANS=, etc.)
+                }
+                const char* p = line.c_str() + first;
+                const char* lim = line.c_str() + last;
+                char* end1 = nullptr;
+                double m = std::strtod(p, &end1);
+                if (end1 == p || end1 >= lim || !std::isfinite(m) || m <= 0.0 || (*end1 != ' ' && *end1 != '\t')) {
+                    throw std::runtime_error("Invalid peak m/z in MGF at line " + std::to_string(line_no));
+                }
+                const char* p2 = end1;
+                while (p2 < lim && (*p2 == ' ' || *p2 == '\t')) ++p2;
+                char* end2 = nullptr;
+                double inten = std::strtod(p2, &end2);
+                if (end2 == p2 || end2 > lim || !std::isfinite(inten) || inten < 0.0) {
+                    throw std::runtime_error("Invalid peak intensity in MGF at line " + std::to_string(line_no));
+                }
+                if (end2 < lim) {
+                    if (*end2 != ' ' && *end2 != '\t') {
+                        throw std::runtime_error("Invalid peak intensity in MGF at line " + std::to_string(line_no));
+                    }
+                    const char* p3 = end2;
+                    while (p3 < lim && (*p3 == ' ' || *p3 == '\t')) ++p3;
+                    if (p3 < lim) {
+                        char* end3 = nullptr;
+                        (void)std::strtol(p3, &end3, 10);
+                        if (end3 == p3 || end3 > lim) {
+                            throw std::runtime_error("Invalid trailing token on MGF peak line " + std::to_string(line_no));
+                        }
+                        if (end3 < lim && (*end3 == '+' || *end3 == '-')) ++end3;
+                        if (end3 != lim) {
+                            throw std::runtime_error("Invalid trailing token on MGF peak line " + std::to_string(line_no));
+                        }
+                    }
+                }
+                if (inten > 0.0) {
+                    peaks.emplace_back(m, static_cast<float>(inten));
                 }
             }
         }

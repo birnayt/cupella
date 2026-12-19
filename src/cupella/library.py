@@ -119,26 +119,45 @@ class SpectralLibrary:
     frag_int: np.ndarray         # (n_frag,) float32
 
 
+def _read_tsv_columns(path: Path, usecols: list[str]) -> tuple[dict[str, np.ndarray], int]:
+    """Read only required TSV columns into numpy arrays (pyarrow when available, else pandas)."""
+    unique_cols = list(dict.fromkeys(usecols))
+    try:
+        import pyarrow.csv as pacsv  # type: ignore
+
+        tbl = pacsv.read_csv(
+            path,
+            read_options=pacsv.ReadOptions(use_threads=True),
+            parse_options=pacsv.ParseOptions(delimiter="\t"),
+            convert_options=pacsv.ConvertOptions(include_columns=unique_cols),
+        )
+        n = tbl.num_rows
+        return {c: tbl[c].to_numpy(zero_copy_only=False) for c in unique_cols}, n
+    except ImportError:
+        df = pd.read_csv(path, sep="\t", usecols=unique_cols, low_memory=False)
+        return {c: df[c].to_numpy() for c in unique_cols}, len(df)
+
+
 def load_tsv_library(
     path: str | Path,
     n_decoys_per_target: int = 3,
-    max_frags_per_prec: int = 8,
+    max_frags_per_prec: int = 12,
     n_threads: int = 0,
 ) -> SpectralLibrary:
-    """Fast vectorized loader for DIA-NN / OpenSWATH / AlphaDIA TSV spectral libraries."""
+    """Fast deterministic loader for DIA-NN / OpenSWATH / AlphaDIA TSV spectral libraries."""
     from . import _cupella_ext as ext
 
     p = Path(path)
     if not p.is_file():
         raise FileNotFoundError(f"Spectral library not found: {p}")
-    df = pd.read_csv(p, sep="\t", low_memory=False)
-    col_map = {c.lower(): c for c in df.columns}
+    header_cols = pd.read_csv(p, sep="\t", nrows=0).columns.tolist()
+    col_map = {c.lower(): c for c in header_cols}
 
     def pick(*opts: str) -> str:
         for o in opts:
             if o.lower() in col_map:
                 return col_map[o.lower()]
-        raise ValueError(f"Spectral library missing required column (tried {opts}; got {list(df.columns)})")
+        raise ValueError(f"Spectral library missing required column (tried {opts}; got {header_cols})")
 
     c_pmz = pick("PrecursorMz", "precursor_mz")
     c_fmz = pick("ProductMz", "FragmentMz", "product_mz", "fragment_mz")
@@ -153,45 +172,169 @@ def load_tsv_library(
     c_fnum = next((col_map[o] for o in ("fragmentseriesnumber", "fragmentnumber", "fragment_number") if o in col_map), None)
     c_fz = next((col_map[o] for o in ("fragmentcharge", "fragment_charge") if o in col_map), None)
 
-    if c_decoy is not None:
-        df = df[df[c_decoy] == 0]
-    df = df.copy()
-    if c_strip is None:
-        df["_strip"] = df[c_mseq].astype(str).map(strip_mod_seq)
-        c_strip = "_strip"
+    need_cols = [c_pmz, c_fmz, c_fint, c_z, c_mseq]
+    for opt_c in (c_strip, c_irt, c_prot, c_decoy, c_ftype, c_fnum, c_fz):
+        if opt_c is not None:
+            need_cols.append(opt_c)
 
-    # Sort deterministically by (mod_seq, charge, -frag_int, frag_mz) and keep top max_frags_per_prec per group
-    df["_key"] = df[c_mseq].astype(str) + "_" + df[c_z].astype(str)
-    df.sort_values(["_key", c_fint, c_fmz], ascending=[True, False, True], kind="mergesort", inplace=True)
-    # Vectorized within-group rank using cumcount
-    rank = df.groupby("_key", sort=False).cumcount()
-    df = df[rank < max_frags_per_prec]
-    if df.empty:
+    cols, n_rows = _read_tsv_columns(p, need_cols)
+    if n_rows == 0 or max_frags_per_prec <= 0:
         return SpectralLibrary(0, n_decoys_per_target, np.array([]), np.array([], np.int32), np.array([]),
                                np.array([], np.int32), np.array([], np.int32), [], [], [],
                                np.array([0], np.int64), np.array([]), np.array([], np.float32))
 
-    keys = df["_key"].to_numpy()
-    starts = np.flatnonzero(np.concatenate(([True], keys[1:] != keys[:-1])))
-    ends = np.concatenate((starts[1:], [len(df)]))
-    foff = np.concatenate((starts, [len(df)])).astype(np.int64)
+    if c_decoy is not None:
+        dec_arr = np.asarray(cols[c_decoy])
+        keep_t = dec_arr == 0
+        if not bool(keep_t.all()):
+            cols = {k: v[keep_t] for k, v in cols.items()}
+            n_rows = int(keep_t.sum())
+            if n_rows == 0:
+                return SpectralLibrary(0, n_decoys_per_target, np.array([]), np.array([], np.int32), np.array([]),
+                                       np.array([], np.int32), np.array([], np.int32), [], [], [],
+                                       np.array([0], np.int64), np.array([]), np.array([], np.float32))
 
-    tgt_seq = df[c_strip].iloc[starts].astype(str).tolist()
-    tgt_mseq = df[c_mseq].iloc[starts].astype(str).tolist()
-    tgt_pmz = df[c_pmz].iloc[starts].to_numpy(dtype=np.float64)
-    tgt_z = df[c_z].iloc[starts].to_numpy(dtype=np.int32)
-    tgt_irt = df[c_irt].iloc[starts].to_numpy(dtype=np.float64) if c_irt is not None else np.zeros(len(starts), dtype=np.float64)
-    tgt_prot = df[c_prot].iloc[starts].astype(str).tolist() if c_prot is not None else ["UNKNOWN"] * len(starts)
+    mseq_raw = cols[c_mseq]
+    if mseq_raw.dtype.kind not in ("O", "U", "S"):
+        mseq_raw = mseq_raw.astype(str)
+    z_raw = np.asarray(cols[c_z], dtype=np.int32)
+    fmz_raw = np.asarray(cols[c_fmz], dtype=np.float64)
+    fint_raw = np.maximum(0.0, np.asarray(cols[c_fint], dtype=np.float32))
+    # Preserve raw intensity sign/value for exact tie ordering (matches previous pandas sort on c_fint)
+    fint_sort = np.asarray(cols[c_fint], dtype=np.float64)
 
-    fmz = df[c_fmz].to_numpy(dtype=np.float64)
-    fint = np.maximum(0.0, df[c_fint].to_numpy(dtype=np.float32))
-    if c_ftype is not None:
-        ft_s = df[c_ftype].astype(str).str.lower().str[0].to_numpy()
-        ftype = np.where(ft_s == "b", 0, np.where(ft_s == "y", 1, 2)).astype(np.uint8)
+    # Fast path when transitions of each (mod_seq, charge) are already stored contiguously (standard TSVs)
+    if n_rows > 1:
+        same_adj = (mseq_raw[1:] == mseq_raw[:-1]) & (z_raw[1:] == z_raw[:-1])
+        run_starts = np.empty(int((~same_adj).sum()) + 1, dtype=np.int64)
+        run_starts[0] = 0
+        run_starts[1:] = np.flatnonzero(~same_adj) + 1
     else:
-        ftype = np.full(len(df), 2, dtype=np.uint8)
-    fnum = df[c_fnum].to_numpy(dtype=np.int16) if c_fnum is not None else np.zeros(len(df), dtype=np.int16)
-    fz = np.maximum(1, df[c_fz].to_numpy(dtype=np.int32)).astype(np.uint8) if c_fz is not None else np.ones(len(df), dtype=np.uint8)
+        same_adj = np.empty(0, dtype=bool)
+        run_starts = np.array([0], dtype=np.int64)
+
+    n_runs = run_starts.size
+    run_mseq_l = [str(v) for v in mseq_raw[run_starts].tolist()]
+    run_z_l = z_raw[run_starts].tolist()
+    run_keys = [f"{ms}_{zv}" for ms, zv in zip(run_mseq_l, run_z_l)]
+    is_contiguous = (len(set(run_keys)) == n_runs)
+
+    if is_contiguous:
+        run_ends = np.empty(n_runs, dtype=np.int64)
+        run_ends[:-1] = run_starts[1:]
+        run_ends[-1] = n_rows
+        run_lens = run_ends - run_starts
+        already_ordered = (n_rows <= 1) or bool(np.all(
+            (fint_sort[:-1][same_adj] > fint_sort[1:][same_adj])
+            | ((fint_sort[:-1][same_adj] == fint_sort[1:][same_adj]) & (fmz_raw[:-1][same_adj] <= fmz_raw[1:][same_adj]))
+        ))
+        if already_ordered:
+            # Slice top max_frags_per_prec directly in O(n_rows)
+            keep_lens = np.minimum(run_lens, int(max_frags_per_prec))
+            if bool((keep_lens == run_lens).all()):
+                # Every group fits within max_frags_per_prec
+                g_ord = sorted(range(n_runs), key=run_keys.__getitem__)
+                if g_ord == list(range(n_runs)):
+                    keep_idx = None
+                    starts = run_starts
+                    foff = np.empty(n_runs + 1, dtype=np.int64)
+                    foff[0] = 0
+                    np.cumsum(keep_lens, out=foff[1:])
+                    tgt_mseq = run_mseq_l
+                else:
+                    g_ord_a = np.asarray(g_ord, dtype=np.int64)
+                    kl_s = keep_lens[g_ord_a]
+                    foff = np.empty(n_runs + 1, dtype=np.int64)
+                    foff[0] = 0
+                    np.cumsum(kl_s, out=foff[1:])
+                    tot_k = int(foff[-1])
+                    keep_idx = np.repeat(run_starts[g_ord_a], kl_s) + (np.arange(tot_k, dtype=np.int64) - np.repeat(foff[:-1], kl_s))
+                    starts = run_starts[g_ord_a]
+                    tgt_mseq = [run_mseq_l[i] for i in g_ord]
+            else:
+                g_ord = sorted(range(n_runs), key=run_keys.__getitem__)
+                g_ord_a = np.asarray(g_ord, dtype=np.int64)
+                kl_s = keep_lens[g_ord_a]
+                foff = np.empty(n_runs + 1, dtype=np.int64)
+                foff[0] = 0
+                np.cumsum(kl_s, out=foff[1:])
+                tot_k = int(foff[-1])
+                keep_idx = np.repeat(run_starts[g_ord_a], kl_s) + (np.arange(tot_k, dtype=np.int64) - np.repeat(foff[:-1], kl_s))
+                starts = run_starts[g_ord_a]
+                tgt_mseq = [run_mseq_l[i] for i in g_ord]
+        else:
+            gid = np.repeat(np.arange(n_runs, dtype=np.int64), run_lens)
+            g_ord = sorted(range(n_runs), key=run_keys.__getitem__)
+            old_to_new = np.empty(n_runs, dtype=np.int64)
+            old_to_new[np.asarray(g_ord, dtype=np.int64)] = np.arange(n_runs, dtype=np.int64)
+            gid_s = old_to_new[gid]
+            ord_r = np.lexsort((fmz_raw, -fint_sort, gid_s))
+            lens_s = run_lens[np.asarray(g_ord, dtype=np.int64)]
+            off_s = np.empty(n_runs + 1, dtype=np.int64)
+            off_s[0] = 0
+            np.cumsum(lens_s, out=off_s[1:])
+            pos_in_g = np.arange(n_rows, dtype=np.int64) - np.repeat(off_s[:-1], lens_s)
+            keep_idx = ord_r[pos_in_g < max_frags_per_prec]
+            kl_s = np.minimum(lens_s, int(max_frags_per_prec))
+            foff = np.empty(n_runs + 1, dtype=np.int64)
+            foff[0] = 0
+            np.cumsum(kl_s, out=foff[1:])
+            starts = keep_idx[foff[:-1]]
+            tgt_mseq = [run_mseq_l[i] for i in g_ord]
+    else:
+        # General fallback for arbitrarily shuffled/interleaved TSV rows
+        keys_s = pd.Series(mseq_raw).astype(str) + "_" + pd.Series(z_raw).astype(str)
+        codes, uniques = pd.factorize(keys_s, sort=True)
+        ord_r = np.lexsort((fmz_raw, -fint_sort, codes.astype(np.int64)))
+        n_grp = len(uniques)
+        lens_s = np.bincount(codes, minlength=n_grp).astype(np.int64)
+        off_s = np.empty(n_grp + 1, dtype=np.int64)
+        off_s[0] = 0
+        np.cumsum(lens_s, out=off_s[1:])
+        pos_in_g = np.arange(n_rows, dtype=np.int64) - np.repeat(off_s[:-1], lens_s)
+        keep_idx = ord_r[pos_in_g < max_frags_per_prec]
+        kl_s = np.minimum(lens_s, int(max_frags_per_prec))
+        foff = np.empty(n_grp + 1, dtype=np.int64)
+        foff[0] = 0
+        np.cumsum(kl_s, out=foff[1:])
+        starts = keep_idx[foff[:-1]]
+        tgt_mseq = [str(v) for v in mseq_raw[starts].tolist()]
+
+    n_tgt = starts.size
+    if c_strip is not None:
+        tgt_seq = [str(v) for v in cols[c_strip][starts].tolist()]
+    else:
+        tgt_seq = [strip_mod_seq(ms) for ms in tgt_mseq]
+    tgt_pmz = np.asarray(cols[c_pmz][starts], dtype=np.float64)
+    tgt_z = z_raw[starts].astype(np.int32, copy=False)
+    tgt_irt = np.asarray(cols[c_irt][starts], dtype=np.float64) if c_irt is not None else np.zeros(n_tgt, dtype=np.float64)
+    tgt_prot = [str(v) for v in cols[c_prot][starts].tolist()] if c_prot is not None else ["UNKNOWN"] * n_tgt
+
+    fmz = fmz_raw if keep_idx is None else np.ascontiguousarray(fmz_raw[keep_idx], dtype=np.float64)
+    fint = fint_raw if keep_idx is None else np.ascontiguousarray(fint_raw[keep_idx], dtype=np.float32)
+    n_f = fmz.size
+    if c_ftype is not None:
+        ft_src = cols[c_ftype] if keep_idx is None else cols[c_ftype][keep_idx]
+        # Fast path for single-char 'b'/'y' strings (avoids .str allocation on 15M rows)
+        is_b = (ft_src == "b") | (ft_src == "B")
+        is_y = (ft_src == "y") | (ft_src == "Y")
+        if bool((is_b | is_y).all()):
+            ftype = np.where(is_b, 0, 1).astype(np.uint8)
+        else:
+            ft_s = pd.Series(ft_src).astype(str).str.lower().str[0].to_numpy()
+            ftype = np.where(ft_s == "b", 0, np.where(ft_s == "y", 1, 2)).astype(np.uint8)
+    else:
+        ftype = np.full(n_f, 2, dtype=np.uint8)
+    if c_fnum is not None:
+        fn_src = cols[c_fnum] if keep_idx is None else cols[c_fnum][keep_idx]
+        fnum = np.ascontiguousarray(fn_src, dtype=np.int16)
+    else:
+        fnum = np.zeros(n_f, dtype=np.int16)
+    if c_fz is not None:
+        fz_src = cols[c_fz] if keep_idx is None else cols[c_fz][keep_idx]
+        fz = np.maximum(1, np.asarray(fz_src, dtype=np.int32)).astype(np.uint8)
+    else:
+        fz = np.ones(n_f, dtype=np.uint8)
 
     # Filter out sequences with non-standard AA cleanly (C++ also checks, keep aligned)
     out = ext.expand_library_with_decoys(

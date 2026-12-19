@@ -372,6 +372,27 @@ inline void integrate_ms1_xic(
     }
 }
 
+// Strictly label-free deterministic tie-break hash (never touches decoy_rank, seq_idx, or pf_idx).
+inline uint64_t label_free_cand_hash(
+    const Peptidoform& pf,
+    const std::string& seq,
+    int8_t charge,
+    int8_t iso_err
+) {
+    uint64_t h = fnv1a_64(seq);
+    uint64_t p = static_cast<uint64_t>(static_cast<uint32_t>(pf.pair_id));
+    uint64_t meta = static_cast<uint64_t>(static_cast<uint8_t>(charge))
+                  | (static_cast<uint64_t>(static_cast<uint8_t>(iso_err)) << 8)
+                  | (static_cast<uint64_t>(pf.n_mods) << 16)
+                  | (static_cast<uint64_t>(pf.mod_type[0]) << 24)
+                  | (static_cast<uint64_t>(static_cast<uint8_t>(pf.mod_pos[0])) << 32)
+                  | (static_cast<uint64_t>(pf.mod_type[1]) << 40)
+                  | (static_cast<uint64_t>(static_cast<uint8_t>(pf.mod_pos[1])) << 48);
+    h ^= splitmix64(p);
+    h ^= splitmix64(meta);
+    return splitmix64(h);
+}
+
 } // namespace detail
 
 // Score all MS2 spectra against DigestDB using exact precursor-mass binary search.
@@ -903,16 +924,30 @@ inline std::vector<PsmHit> search_dda(
             }
 
             if (cands.empty()) continue;
-            std::sort(cands.begin(), cands.end(), [&](const CandScore& a, const CandScore& b) {
+            auto cand_less = [&](const CandScore& a, const CandScore& b) {
                 if (a.comb != b.comb) return a.comb > b.comb;
                 if (a.xcorr_z != b.xcorr_z) return a.xcorr_z > b.xcorr_z;
                 if (a.hyperscore != b.hyperscore) return a.hyperscore > b.hyperscore;
                 if (a.poisson_ll != b.poisson_ll) return a.poisson_ll > b.poisson_ll;
                 const auto& pa = db.peptidoforms[static_cast<size_t>(a.pf_idx)];
                 const auto& pb = db.peptidoforms[static_cast<size_t>(b.pf_idx)];
-                if (pa.pair_id != pb.pair_id) return pa.pair_id < pb.pair_id;
-                return pa.decoy_rank < pb.decoy_rank;
-            });
+                const std::string& sa = db.sequences[static_cast<size_t>(pa.seq_idx)];
+                const std::string& sb = db.sequences[static_cast<size_t>(pb.seq_idx)];
+                uint64_t ha = detail::label_free_cand_hash(pa, sa, a.charge, a.iso_err);
+                uint64_t hb = detail::label_free_cand_hash(pb, sb, b.charge, b.iso_err);
+                if (ha != hb) return ha < hb;
+                if (sa != sb) return sa < sb;
+                if (a.charge != b.charge) return a.charge < b.charge;
+                if (a.iso_err != b.iso_err) return a.iso_err < b.iso_err;
+                if (pa.n_mods != pb.n_mods) return pa.n_mods < pb.n_mods;
+                if (pa.mod_type[0] != pb.mod_type[0]) return pa.mod_type[0] < pb.mod_type[0];
+                if (pa.mod_pos[0] != pb.mod_pos[0]) return pa.mod_pos[0] < pb.mod_pos[0];
+                if (pa.mod_type[1] != pb.mod_type[1]) return pa.mod_type[1] < pb.mod_type[1];
+                if (pa.mod_pos[1] != pb.mod_pos[1]) return pa.mod_pos[1] < pb.mod_pos[1];
+                if (pa.neutral_mass != pb.neutral_mass) return pa.neutral_mass < pb.neutral_mass;
+                return pa.pair_id < pb.pair_id;
+            };
+            std::sort(cands.begin(), cands.end(), cand_less);
 
             double mean_s = (n_eval > 0) ? (sum_s / static_cast<double>(n_eval)) : 0.0;
             double var_s = (n_eval > 1) ? std::max(0.0, (sum_s2 - static_cast<double>(n_eval) * mean_s * mean_s) / static_cast<double>(n_eval - 1)) : 0.0;
@@ -990,16 +1025,7 @@ inline std::vector<PsmHit> search_dda(
                 cs.comb += 0.6 * cs.nl_xcorr;
             }
             if (n_ref > 1) {
-                std::sort(cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(n_ref), [&](const CandScore& a, const CandScore& b) {
-                    if (a.comb != b.comb) return a.comb > b.comb;
-                    if (a.xcorr_z != b.xcorr_z) return a.xcorr_z > b.xcorr_z;
-                    if (a.hyperscore != b.hyperscore) return a.hyperscore > b.hyperscore;
-                    if (a.poisson_ll != b.poisson_ll) return a.poisson_ll > b.poisson_ll;
-                    const auto& pa = db.peptidoforms[static_cast<size_t>(a.pf_idx)];
-                    const auto& pb = db.peptidoforms[static_cast<size_t>(b.pf_idx)];
-                    if (pa.pair_id != pb.pair_id) return pa.pair_id < pb.pair_id;
-                    return pa.decoy_rank < pb.decoy_rank;
-                });
+                std::sort(cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(n_ref), cand_less);
             }
 
             // Retain up to top_k distinct sequences (so positional mod isomers don't crowd out distinct runner-ups)

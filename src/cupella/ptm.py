@@ -177,6 +177,7 @@ def score_phospho_psms_raw(
 def finalize_phospho_localization(
     raw_records: list[dict[str, Any]],
     fdr: float = 0.01,
+    flr: float = 0.01,
 ) -> tuple[list[dict[str, Any]], float]:
     """Calibrate beta strictly on confident target PSMs and compute non-diluted global FLR."""
     if not raw_records:
@@ -241,6 +242,7 @@ def finalize_phospho_localization(
             "lflr": 1.0 - best_p,
             "beta": float(beta),
             "global_flr": 1.0,
+            "passes_flr": False,
         })
         if is_tgt and (not is_pala) and spec_q <= q_eval:
             if post.size == 1:
@@ -253,8 +255,10 @@ def finalize_phospho_localization(
     if ambig_idx:
         gflr = compute_global_flr(np.asarray(ambig_probs, dtype=np.float64))
         for idx, g in zip(ambig_idx, gflr.tolist()):
-            # Union-bound floor: a localized site cannot have lower error than its parent PSM q-value
+            # Floor: a localized site cannot have lower error than its parent PSM q-value
             out[idx]["global_flr"] = float(max(g, float(out[idx].get("spectrum_q", 0.0))))
+    for row in out:
+        row["passes_flr"] = bool(row.get("is_target", False) and (not row.get("is_pala_decoy", False)) and float(row["global_flr"]) <= flr)
     return out, float(beta)
 
 

@@ -1,9 +1,11 @@
-"""Entrapment-calibrated, group-CV rescoring and Multi-Knockoff+ hierarchical FDR."""
+"""Entrapment-audited, group-CV rescoring and Multi-Knockoff+ hierarchical FDR."""
 
 from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
+import hashlib
+import heapq
 from typing import Any
 
 import numpy as np
@@ -298,6 +300,16 @@ def collapse_and_fdr(
     return q_all, best_mask
 
 
+def _splitmix64_str(s: str) -> int:
+    """Deterministic, order-independent 64-bit SplitMix64 hash of a canonical UTF-8 string."""
+    digest = hashlib.blake2b(s.encode("utf-8"), digest_size=8).digest()
+    x = int.from_bytes(digest, "little")
+    x = (x + 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+    x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+    x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+    return x ^ (x >> 31)
+
+
 def picked_protein_group_fdr(
     pep_scores: np.ndarray,
     pep_is_target: np.ndarray,
@@ -313,7 +325,7 @@ def picked_protein_group_fdr(
     Each protein `p` has 1 target instance (rank 0) and `m` paired decoy instances (ranks 1..m) built
     from the exact paired decoy peptides of `p`'s target peptides (guaranteeing exact length/peptide-count parity!).
     Score of (p, rank) = exact Laplace-Bayes log-Bayes-factor integrated over theta ~ Beta(1, 1)
-    via 8-point Gauss-Legendre quadrature using monotone isotonic (PAVA) single-peptide PEPs,
+    via 8-point Gauss-Legendre quadrature using 5-fold protein-group-disjoint cross-fitted monotone isotonic (PAVA) single-peptide PEPs,
     strictly identical for target and every decoy rank (falls back to best-peptide score when
     estimated true peptide count is < 1 or fewer than 20 targets/decoys are observed).
     Returns (protein_groups_list, mapping (orig_pep_id, decoy_rank) -> leading_protein_group).
@@ -329,79 +341,26 @@ def picked_protein_group_fdr(
     if not best_pep:
         return [], {}
 
-    # Step 2: Estimate monotone single-peptide local FDR PEP(s) = P(null | s) strictly from T vs D/m
-    # via isotonic regression (PAVA), mapping to the exact empirical-Bayes likelihood ratio BF_i = f_1(s)/f_0(s).
-    # Canonical sort on (op, dr) ensures strict determinism independent of dict insertion order.
-    keys = sorted(best_pep.keys())
-    k_op = np.array([k[0] for k in keys], dtype=np.int64)
-    k_dr = np.array([k[1] for k in keys], dtype=np.int32)
-    k_sc = np.array([best_pep[k] for k in keys], dtype=np.float64)
-    k_ist = k_dr == 0
-    n_dec_obs = int((~k_ist).sum())
-    n_tgt_obs = int(k_ist.sum())
-    use_bayes_llr = (n_dec_obs >= 20 and n_tgt_obs >= 20 and n_decoys_per_target > 0)
-    bf_map: dict[tuple[int, int], float] = {}
-    if use_bayes_llr:
-        m_f = float(n_decoys_per_target)
-        # Sort ascending by score; tie-break deterministically (decoys first is conservative for lower PEP)
-        ord_i = np.lexsort((k_ist.astype(np.int8), k_dr, k_op, k_sc))
-        so = k_sc[ord_i]
-        is_dec_o = (~k_ist[ord_i]).astype(np.float64)
-        n_k = so.size
-        if n_k > 4000:
-            edges = np.linspace(0, n_k, 4001, dtype=np.int64)
-            bx = np.empty(4000, dtype=np.float64)
-            by = np.empty(4000, dtype=np.float64)
-            bw = np.empty(4000, dtype=np.float64)
-            for j in range(4000):
-                a_j = int(edges[j])
-                b_j = int(edges[j + 1])
-                bx[j] = 0.5 * (so[a_j] + so[b_j - 1])
-                bw[j] = float(b_j - a_j)
-                by[j] = float(np.mean(is_dec_o[a_j:b_j]))
-            iso = isotonic_regression(by, weights=bw, increasing=False)
-            pd_hat = np.clip(iso.x, 0.0, m_f / (m_f + 1.0))
-            pd_all = np.interp(k_sc, bx, pd_hat)
-        else:
-            iso = isotonic_regression(is_dec_o, increasing=False)
-            pd_all = np.empty(n_k, dtype=np.float64)
-            pd_all[ord_i] = np.clip(iso.x, 0.0, m_f / (m_f + 1.0))
-        # Jeffreys-like lower floor 0.5 / n_dec_obs keeps BF_i finite in the zero-decoy extreme tail
-        pd_all = np.maximum(pd_all, 0.5 / float(n_dec_obs))
-        k_pep = np.clip((pd_all / (1.0 - pd_all)) / m_f, 1e-6, 1.0)
-        n_true_est = float(np.sum(1.0 - k_pep[k_ist]))
-        pi1 = float(np.clip(n_true_est / float(n_tgt_obs), 1e-4, 0.99))
-        prior_odds_inv = (1.0 - pi1) / pi1
-        if n_true_est < 1.0:
-            use_bayes_llr = False
-        else:
-            k_bf = ((1.0 - k_pep) / k_pep) * prior_odds_inv
-            bf_map = dict(zip(keys, k_bf.tolist()))
-
-    # 8-point Gauss-Legendre quadrature on (0, 1) for exact Laplace-Bayes Beta(1, 1) marginal likelihood:
-    # BF_group = integral_0^1 prod_{i=1}^K [(1 - theta) + theta * BF_i] d_theta  (zero tuning constants!)
-    gl_x, gl_w = roots_jacobi(8, 0.0, 0.0)
-    gl_nodes = 0.5 * (1.0 + gl_x)
-    gl_log_w = np.log(gl_w / np.sum(gl_w))
-    gl_log_1mt = np.log(1.0 - gl_nodes)
+    # Step 2: Greedy Occam's razor protein grouping on the union of observed peptide pairs
+    # (strictly symmetric across target and decoy ranks, and performed before PEP fitting so folds
+    # are strictly protein-group-disjoint!).
     prot_peps: dict[int, list[int]] = defaultdict(list)
-    seen_ops = sorted({op for op, _ in best_pep})
+    seen_ops = sorted({op for op, _ in best_pep if int(pep_prot_offsets[op]) < int(pep_prot_offsets[op + 1])})
+    if not seen_ops:
+        return [], {}
     for op in seen_ops:
         lo = int(pep_prot_offsets[op])
         hi = int(pep_prot_offsets[op + 1])
         for p in pep_prot_ids[lo:hi].tolist():
             prot_peps[int(p)].append(op)
 
-    # Greedy Occam's razor protein grouping on target-observed peptides (strictly identical mapping for T & D!)
-    # Group indistinguishable proteins sharing identical observed target peptide sets
     sig_to_prots: dict[tuple[int, ...], list[int]] = defaultdict(list)
     for p, ops in prot_peps.items():
         sig_to_prots[tuple(sorted(ops))].append(p)
 
-    # Fast lazy max-heap greedy Occam's razor set cover (exact same result, O(E log V)!)
-    import heapq
+    # Fast lazy max-heap greedy Occam's razor set cover (O(E log V)); canonical min protein name breaks ties.
     raw_groups = sorted(
-        [(set(sig), sorted(ps), protein_names[min(ps)]) for sig, ps in sig_to_prots.items()],
+        [(set(sig), sorted(ps), min(protein_names[p] for p in ps)) for sig, ps in sig_to_prots.items()],
         key=lambda x: (-len(x[0]), x[2]),
     )
     gains = [len(rg[0]) for rg in raw_groups]
@@ -436,6 +395,88 @@ def picked_protein_group_fdr(
             for other in pep_to_raw[op]:
                 if not used[other]:
                     gains[other] -= 1
+
+    # Step 3: Cross-fit monotone single-peptide local FDR PEP(s) = P(null | s) strictly out-of-fold
+    # across K = 5 protein-group-disjoint folds assigned by SplitMix64 hash of the canonical leading
+    # protein name (independent of input/FASTA order). All razor peptides and all (1 + m) ranks of a
+    # protein group stay in one fold, eliminating in-sample PAVA selection bias.
+    n_folds = 5
+    n_bins = 4000
+    gid_fold = np.fromiter(
+        (_splitmix64_str(min(protein_names[p] for p in ps)) % n_folds for ps, _ in groups),
+        dtype=np.int32,
+        count=len(groups),
+    )
+    keys = sorted(k for k in best_pep.keys() if k[0] in pep_to_group)
+    k_op = np.fromiter((k[0] for k in keys), dtype=np.int64, count=len(keys))
+    k_dr = np.fromiter((k[1] for k in keys), dtype=np.int32, count=len(keys))
+    k_sc = np.fromiter((best_pep[k] for k in keys), dtype=np.float64, count=len(keys))
+    k_ist = k_dr == 0
+    k_fold = np.fromiter((gid_fold[pep_to_group[int(op)]] for op in k_op.tolist()), dtype=np.int32, count=len(keys))
+
+    use_bayes_llr = (n_decoys_per_target > 0 and len(groups) >= n_folds)
+    bf_map: dict[tuple[int, int], float] = {}
+    if use_bayes_llr:
+        m_f = float(n_decoys_per_target)
+        pd_cap = m_f / (m_f + 1.0)
+        k_bf = np.ones(len(keys), dtype=np.float64)
+        for fld in range(n_folds):
+            vm = k_fold == fld
+            if not vm.any():
+                continue
+            tm = ~vm
+            n_dec_tr = int((tm & ~k_ist).sum())
+            n_tgt_tr = int((tm & k_ist).sum())
+            if n_dec_tr < 20 or n_tgt_tr < 20:
+                use_bayes_llr = False
+                break
+            tr_sc = k_sc[tm]
+            tr_dec = (~k_ist[tm]).astype(np.float64)
+            # Aggregate exact score ties first for strict tie-invariance
+            ux, inv = np.unique(tr_sc, return_inverse=True)
+            cnt = np.bincount(inv).astype(np.float64)
+            dsum = np.bincount(inv, weights=tr_dec)
+            if ux.size > n_bins:
+                # Partition unique sorted scores by cumulative count so tied scores never split bins
+                ccnt = np.cumsum(cnt)
+                q_targets = np.linspace(0.0, ccnt[-1], n_bins + 1)[1:-1]
+                cuts = np.searchsorted(ccnt, q_targets, side="right")
+                edges = np.unique(np.concatenate(([0], cuts, [ux.size])))
+                if edges.size < 2:
+                    use_bayes_llr = False
+                    break
+                bw = np.add.reduceat(cnt, edges[:-1])
+                bd = np.add.reduceat(dsum, edges[:-1])
+                bx = 0.5 * (ux[edges[:-1]] + ux[edges[1:] - 1])
+                iso = isotonic_regression(bd / bw, weights=bw, increasing=False)
+                px = bx
+                py_hat = np.clip(iso.x, 0.0, pd_cap)
+            else:
+                iso = isotonic_regression(dsum / cnt, weights=cnt, increasing=False)
+                px = ux
+                py_hat = np.clip(iso.x, 0.0, pd_cap)
+            # Jeffreys-like lower floor 0.5 / n_dec_tr keeps BF_i finite in the zero-decoy extreme tail
+            pd_floor = 0.5 / float(n_dec_tr)
+            pd_tr_t = np.maximum(np.interp(tr_sc[k_ist[tm]], px, py_hat), pd_floor)
+            pep_tr_t = np.clip((pd_tr_t / (1.0 - pd_tr_t)) / m_f, 1e-6, 1.0)
+            n_true_est = float(np.sum(1.0 - pep_tr_t))
+            if n_true_est < 1.0:
+                use_bayes_llr = False
+                break
+            pi1 = float(np.clip(n_true_est / float(n_tgt_tr), 1e-4, 0.99))
+            prior_odds_inv = (1.0 - pi1) / pi1
+            pd_val = np.maximum(np.interp(k_sc[vm], px, py_hat), pd_floor)
+            pep_val = np.clip((pd_val / (1.0 - pd_val)) / m_f, 1e-6, 1.0)
+            k_bf[vm] = ((1.0 - pep_val) / pep_val) * prior_odds_inv
+        if use_bayes_llr:
+            bf_map = dict(zip(keys, k_bf.tolist()))
+
+    # 8-point Gauss-Legendre quadrature on (0, 1) for exact Laplace-Bayes Beta(1, 1) marginal likelihood:
+    # BF_group = integral_0^1 prod_{i=1}^K [(1 - theta) + theta * BF_i] d_theta
+    gl_x, gl_w = roots_jacobi(8, 0.0, 0.0)
+    gl_nodes = 0.5 * (1.0 + gl_x)
+    gl_log_w = np.log(gl_w / np.sum(gl_w))
+    gl_log_1mt = np.log(1.0 - gl_nodes)
 
     # Score every (gid, decoy_rank) identically using best-peptide + excess-evidence sum (Savitski picked)
     rows_score = []

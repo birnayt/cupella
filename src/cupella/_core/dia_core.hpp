@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <limits>
 #include <vector>
+#include <unordered_map>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -106,10 +107,43 @@ struct DiaPeakHit {
     double  nnls_interf_frac = 0.0;
     double  nnls_r2_gain = 0.0;
     double  nnls_n_comp = 0.0;
+    // Full-spectrum (0..nf-1, up to 12) and secondary-tier (6..nf-1) transition features
+    double  all_lib_cos_demux = 0.0;
+    double  all_lib_cos_lin_demux = 0.0;
+    double  all_lib_cos_log_demux = 0.0;
+    double  all_n_matched = 0.0;
+    double  all_n_demux = 0.0;
+    double  all_matched_lib_frac_demux = 0.0;
+    double  all_idf_dem = 0.0;
+    double  all_idf_w = 0.0;
+    double  all_coel_p_wmean = 0.0;
+    double  all_frag_bg_snr = 0.0;
+    double  all_w_abs_ppm = 1.0;
+    double  sec_n_demux = 0.0;
+    double  sec_n_both = 0.0;
+    double  sec_idf_dem = 0.0;
+    double  sec_idf_w = 0.0;
+    double  sec_coel_p = 0.0;
+    double  sec_w_abs_ppm = 1.0;
+    // MS1 temporal/isotope fidelity & apex spectral consistency
+    double  ms1_ppm_trace_std = 1.0;
+    double  ms1_iso_m1_err = 1.0;
+    double  ms1_m0_frac_scans = 0.0;
+    double  ms1_m1_frac_scans = 0.0;
+    double  coel_apex_spec_cos = 0.0;
+    // Smooth Student-t / Cauchy mass-accuracy log-likelihoods (preserve precision at wide MS2 tol)
+    double  frag_mass_ll = 0.0;
+    double  all_frag_mass_ll = 0.0;
+    double  frag_tight_frac = 0.0;
+    // Strictly T/D-blind fragment-level competition against stronger co-eluting peaks
+    double  comp_n_unshared = 0.0;
+    double  comp_frac_unshared = 0.0;
+    double  comp_n_shared_stronger = 0.0;
+    double  comp_score_gap = 20.0;
     // Internal local precursor index (used during strip NNLS, not exported as feature)
     int32_t local_pi = 0;
-    // Per-fragment Gaussian-weighted integrated demux areas (up to 8 top transitions)
-    double  frag_areas[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    // Per-fragment Gaussian-weighted integrated demux areas (up to 12 top transitions)
+    float   frag_areas[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 };
 
 // Compact deterministic 0.1-Da bucketed m/z-sorted inverted peak index over a subset of scans.
@@ -313,7 +347,11 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
     const char* seq_buf = nullptr,
     const int32_t* seq_off = nullptr,
     const uint8_t* use_xby = nullptr,
-    bool run_nnls = true
+    bool run_nnls = true,
+    const float* prec_pred_rt = nullptr,
+    double rt_sigma = 0.0,
+    int min_frag_hits = 3,
+    double ms2_sig_ppm = 2.0
 ) {
     if (n_win_scans < 3 || n_prec == 0 || top_p <= 0) return {};
     constexpr double PI = 3.14159265358979323846;
@@ -413,27 +451,33 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
         }
     }
 
-    // Gaussian matched-filter kernel of radius ceil(2.5 * sig)
+    // Gaussian matched-filter kernel: sqrt-intensity trace has sigma_sq = sqrt(2) * sigma_lin
     const double sig = std::clamp(sigma_scans, 0.75, 25.0);
-    const int rad = std::clamp(static_cast<int>(std::ceil(2.5 * sig)), 2, 48);
-    const int half_w = std::clamp(static_cast<int>(std::ceil(2.0 * sig)), 2, 32);
+    const double sig_sq = sig * 1.4142135623730951;
+    const int rad = std::clamp(static_cast<int>(std::ceil(2.2 * sig_sq)), 2, 48);
+    const int half_w = std::clamp(static_cast<int>(std::ceil(2.2 * sig_sq)), 2, 32);
     std::vector<double> kern(static_cast<size_t>(2 * rad + 1));
     double ksum = 0.0;
     for (int d = -rad; d <= rad; ++d) {
-        double v = std::exp(-0.5 * (static_cast<double>(d) / sig) * (static_cast<double>(d) / sig));
+        double v = std::exp(-0.5 * (static_cast<double>(d) / sig_sq) * (static_cast<double>(d) / sig_sq));
         kern[static_cast<size_t>(d + rad)] = v;
         ksum += v;
     }
     for (double& v : kern) v /= ksum;
-    // Unnormalized Gaussian weights for apex integration & ideal-Gaussian shape correlation
+    // Linear-intensity Gaussian weights for apex integration & sqrt-intensity weights for shape correlation
     std::vector<double> g_wt(static_cast<size_t>(2 * half_w + 1));
+    std::vector<double> g_wt_sq(static_cast<size_t>(2 * half_w + 1));
     for (int d = -half_w; d <= half_w; ++d) {
         g_wt[static_cast<size_t>(d + half_w)] = std::exp(-0.5 * (static_cast<double>(d) / sig) * (static_cast<double>(d) / sig));
+        g_wt_sq[static_cast<size_t>(d + half_w)] = std::exp(-0.5 * (static_cast<double>(d) / sig_sq) * (static_cast<double>(d) / sig_sq));
     }
 
     const int32_t nws32 = static_cast<int32_t>(n_win_scans);
-    const double ms1_tol_eff = std::max(10.0, ms1_tol_ppm);
+    const double ms1_tol_eff = std::max(2.0, ms1_tol_ppm);
     const double ms2_tol_eff = std::max(1.0, ms2_tol_ppm);
+    const double ms2_sig_eff = std::max(1.0, ms2_sig_ppm);
+    const double inv_ms2_sig = 1.0 / ms2_sig_eff;
+    const int min_frag_base = std::max(2, min_frag_hits);
     const double mix_raw = std::clamp(raw_pick_mix, 0.0, 1.0);
     const int max_hits_per_prec = top_p;
 
@@ -456,7 +500,8 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
         std::vector<double>   s_raw_v(static_cast<size_t>(n_win_scans), 0.0);
         std::vector<double>   s_dem_v(static_cast<size_t>(n_win_scans), 0.0);
         std::vector<int32_t>  s_raw_c(static_cast<size_t>(n_win_scans), 0);
-        std::vector<int32_t>  s_dem_c(static_cast<size_t>(n_win_scans), 0);
+        std::vector<double>   s_raw_lf(static_cast<size_t>(n_win_scans), 0.0);
+        std::vector<double>   s_dem_lf(static_cast<size_t>(n_win_scans), 0.0);
         std::vector<int32_t>  s_touched;
         s_touched.reserve(256);
         uint32_t cur_sep = 1;
@@ -473,7 +518,7 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
         std::vector<int32_t>  m_hpos(static_cast<size_t>(std::max<int64_t>(1, n_ms1)), -1);
         uint32_t cur_mep = 1;
 
-        std::vector<double> lib_w, lib_lin;
+        std::vector<double> lib_w, lib_lin, core_w, core_lin;
         std::vector<int32_t> f_tot_cnt;
         std::vector<double> f_tot_int;
         std::vector<int32_t> hit_off;
@@ -494,9 +539,9 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
         // Local dense patch around each chosen apex (nf x W, W <= 65)
         std::vector<double> loc_raw, loc_dem, loc_ppm;
         std::vector<double> loc_c_dem, loc_c_raw, loc_c_p0, loc_c_p1;
-        std::vector<double> loc_g, loc_tr_a, loc_tr_b, loc_other;
+        std::vector<double> loc_g, loc_g_sq, loc_tr_a, loc_tr_b, loc_other, loc_c_all_dem, loc_c_sec_dem;
         std::vector<double> f_area_raw, f_area_dem, f_area_p0, f_area_p1, f_coel_p;
-        std::vector<double> loc_ms1[4];
+        std::vector<double> loc_ms1[4], loc_ms1_ppm;
         std::vector<double> xby_mz;
         std::vector<uint8_t> xby_type; // 0=b, 1=y
         std::vector<int16_t> xby_num;
@@ -542,10 +587,13 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
             const int32_t t0_pad = std::max<int32_t>(0, t0 - 2);
             const int32_t t1_pad = std::min<int32_t>(nws32, t1 + 2);
 
-            // Normalize library intensities (sqrt-space unit vector + linear normalized)
+            // Normalize library intensities: full (0..nf-1) and high-SNR core (0..nf_core-1, top-6)
+            const int64_t nf_core = std::min<int64_t>(nf, 6);
             lib_w.resize(static_cast<size_t>(nf));
             lib_lin.resize(static_cast<size_t>(nf));
-            double lw_sq = 0.0, ll_sum = 0.0;
+            core_w.resize(static_cast<size_t>(nf_core));
+            core_lin.resize(static_cast<size_t>(nf_core));
+            double lw_sq = 0.0, ll_sum = 0.0, cw_sq = 0.0, cl_sum = 0.0;
             for (int64_t f = 0; f < nf; ++f) {
                 double lv = std::max(0.0, static_cast<double>(frag_int[fo + f]));
                 lib_lin[static_cast<size_t>(f)] = lv;
@@ -553,12 +601,25 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
                 double w = std::sqrt(lv);
                 lib_w[static_cast<size_t>(f)] = w;
                 lw_sq += w * w;
+                if (f < nf_core) {
+                    core_lin[static_cast<size_t>(f)] = lv;
+                    cl_sum += lv;
+                    core_w[static_cast<size_t>(f)] = w;
+                    cw_sq += w * w;
+                }
             }
-            if (lw_sq <= 0.0 || ll_sum <= 0.0) continue;
+            if (lw_sq <= 0.0 || ll_sum <= 0.0 || cw_sq <= 0.0 || cl_sum <= 0.0) continue;
             const double inv_lw = 1.0 / std::sqrt(lw_sq);
+            const double inv_ll = 1.0 / ll_sum;
             for (int64_t f = 0; f < nf; ++f) {
                 lib_w[static_cast<size_t>(f)] *= inv_lw;
-                lib_lin[static_cast<size_t>(f)] /= ll_sum;
+                lib_lin[static_cast<size_t>(f)] *= inv_ll;
+            }
+            const double inv_cw = 1.0 / std::sqrt(cw_sq);
+            const double inv_cl = 1.0 / cl_sum;
+            for (int64_t f = 0; f < nf_core; ++f) {
+                core_w[static_cast<size_t>(f)] *= inv_cw;
+                core_lin[static_cast<size_t>(f)] *= inv_cl;
             }
 
             // Query inverted MS2 index for each fragment (O(1) + O(k_hits))
@@ -570,7 +631,8 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
             s_touched.clear();
             int n_frags_in_win = 0;
             int n_raw_hit2 = 0;
-            const double inv_nf = 1.0 / static_cast<double>(nf);
+            const double inv_nf_core = 1.0 / static_cast<double>(nf_core);
+            const int min_frag_req = static_cast<int>(std::min<int64_t>(nf, min_frag_base));
             const MzPeakEntry* pk_data = ms2_idx.peaks.data();
 
             for (int64_t f = 0; f < nf; ++f) {
@@ -619,8 +681,9 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
                 if (h_end == h_start) continue;
                 ++n_frags_in_win;
 
-                // Accumulate composite raw & staggered-demux traces on touched scans in [t0, t1)
+                // Accumulate intensity-weighted composite raw & staggered-demux traces in [t0, t1)
                 const double wf = lib_w[static_cast<size_t>(f)];
+                const double lf_p = lib_lin[static_cast<size_t>(f)];
                 for (size_t hi = h_start; hi < h_end; ++hi) {
                     const int32_t lt = all_hits[hi].lt;
                     if (lt < t0 || lt >= t1) continue;
@@ -645,36 +708,38 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
                         s_ep[ltu] = cur_sep;
                         s_raw_v[ltu] = wf * std::sqrt(y_obs);
                         s_raw_c[ltu] = 1;
+                        s_raw_lf[ltu] = lf_p;
                         if (y_dem > 0.0) {
                             s_dem_v[ltu] = wf * std::sqrt(y_dem);
-                            s_dem_c[ltu] = 1;
+                            s_dem_lf[ltu] = lf_p;
                         } else {
                             s_dem_v[ltu] = 0.0;
-                            s_dem_c[ltu] = 0;
+                            s_dem_lf[ltu] = 0.0;
                         }
                         s_touched.push_back(lt);
                     } else {
                         s_raw_v[ltu] += wf * std::sqrt(y_obs);
                         if (++s_raw_c[ltu] == 2) ++n_raw_hit2;
+                        s_raw_lf[ltu] += lf_p;
                         if (y_dem > 0.0) {
                             s_dem_v[ltu] += wf * std::sqrt(y_dem);
-                            ++s_dem_c[ltu];
+                            s_dem_lf[ltu] += lf_p;
                         }
                     }
                 }
             }
             hit_off[static_cast<size_t>(nf)] = static_cast<int32_t>(all_hits.size());
-            if (n_frags_in_win < 2 || n_raw_hit2 == 0) continue;
+            if (n_frags_in_win < min_frag_req || n_raw_hit2 == 0) continue;
 
-            // Sparse Gaussian matched-filter smoothing on touched scans
+            // Sparse Gaussian matched-filter smoothing on touched scans (intensity-fraction weighted)
             bump_smep();
             sm_touched.clear();
             for (int32_t lt : s_touched) {
                 const size_t ltu = static_cast<size_t>(lt);
-                double cr = s_raw_v[ltu] * (static_cast<double>(s_raw_c[ltu]) * inv_nf);
+                double cr = s_raw_v[ltu] * s_raw_lf[ltu];
                 double cp = cr;
                 if (is_staggered) {
-                    double cd = s_dem_v[ltu] * (static_cast<double>(s_dem_c[ltu]) * inv_nf);
+                    double cd = s_dem_v[ltu] * s_dem_lf[ltu];
                     cp = (1.0 - mix_raw) * cd + mix_raw * cr;
                 }
                 if (cp <= 0.0) continue;
@@ -712,11 +777,11 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
                 return a.first > b.first || (a.first == b.first && a.second < b.second);
             });
 
-            // Non-maximum suppression of radius max(2, rad)
+            // Non-maximum suppression of radius max(2, ceil(2 * sig_lin))
             chosen.clear();
             double top_sm0 = peaks[0].first;
             double top_sm1 = 0.0;
-            const int32_t nms_r = std::max(2, rad);
+            const int32_t nms_r = std::max(2, std::clamp(static_cast<int>(std::ceil(2.0 * sig)), 2, 24));
             for (const auto& kv : peaks) {
                 int32_t tc = kv.second;
                 bool clash = false;
@@ -729,8 +794,29 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
                     if (static_cast<int>(chosen.size()) >= std::max(max_hits_per_prec, 2)) break;
                 }
             }
-            const size_t n_score_peaks = std::min(chosen.size(), static_cast<size_t>(max_hits_per_prec));
-            if (n_score_peaks == 0) continue;
+            size_t n_raw_cand = std::min(chosen.size(), static_cast<size_t>(max_hits_per_prec));
+            if (n_raw_cand == 0) continue;
+            // Quick exact pre-filter on apex +- 1 matched fragment count before querying MS1 & extra b/y ions
+            uint8_t cand_keep[16] = {};
+            int n_any_keep = 0;
+            for (size_t pk_i = 0; pk_i < n_raw_cand && pk_i < 16; ++pk_i) {
+                int32_t tc = chosen[pk_i];
+                int n_hit = 0;
+                for (int64_t f = 0; f < nf; ++f) {
+                    int32_t h0 = hit_off[static_cast<size_t>(f)];
+                    int32_t h1 = hit_off[static_cast<size_t>(f + 1)];
+                    for (int32_t hi = h0; hi < h1; ++hi) {
+                        if (std::abs(all_hits[static_cast<size_t>(hi)].lt - tc) <= 1 && all_hits[static_cast<size_t>(hi)].inten > 0.0f) {
+                            ++n_hit;
+                            break;
+                        }
+                    }
+                    if (n_hit >= min_frag_req) break;
+                }
+                if (n_hit >= min_frag_req) { cand_keep[pk_i] = 1; ++n_any_keep; }
+            }
+            if (n_any_keep == 0) continue;
+            const size_t n_score_peaks = n_raw_cand;
 
             // Query MS1 inverted index ONCE per surviving precursor (M-1, M0, M+1, M+2)
             const double pmz = prec_mz[pi];
@@ -809,11 +895,13 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
                     }
                     if (aa_ok) {
                         const int max_fz = (pz >= 3) ? 2 : 1;
-                        int32_t c_lo = chosen[0], c_hi = chosen[0];
-                        for (size_t k = 1; k < n_score_peaks; ++k) {
+                        int32_t c_lo = nws32, c_hi = -1;
+                        for (size_t k = 0; k < n_score_peaks; ++k) {
+                            if (k < 16 && !cand_keep[k]) continue;
                             if (chosen[k] < c_lo) c_lo = chosen[k];
                             if (chosen[k] > c_hi) c_hi = chosen[k];
                         }
+                        if (c_hi < 0) { c_lo = chosen[0]; c_hi = chosen[0]; }
                         c_lo = std::max<int32_t>(0, c_lo - half_w);
                         c_hi = std::min<int32_t>(nws32 - 1, c_hi + half_w);
                         const int32_t excl_w = 4 * half_w + 1;
@@ -867,6 +955,7 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
             // Score each chosen apex using a tiny local dense patch [w0_pad, w1_pad)
             auto& out_vec = per_prec[static_cast<size_t>(pi)];
             for (size_t pk_i = 0; pk_i < n_score_peaks; ++pk_i) {
+                if (pk_i < 16 && !cand_keep[pk_i]) continue;
                 const int32_t tc = chosen[pk_i];
                 const int32_t w0 = std::max(t0, tc - half_w);
                 const int32_t w1 = std::min(t1, tc + half_w + 1);
@@ -879,13 +968,23 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
                 const int32_t ex1 = std::min<int32_t>(nws32, tc + 2 * half_w + 1);
                 const int32_t n_out_scans = std::max<int32_t>(1, nws32 - (ex1 - ex0));
 
-                // FWHM on smoothed trace around tc
+                // Linearly interpolated FWHM on smoothed sqrt-intensity trace around tc
                 const double sm_tc = get_sm(tc);
                 const double half_val = 0.5 * sm_tc;
                 int32_t wl = tc, wr = tc;
                 while (wl > t0 && get_sm(wl) > half_val) --wl;
                 while (wr + 1 < t1 && get_sm(wr) > half_val) ++wr;
-                const float fwhm = static_cast<float>(std::max<int32_t>(1, wr - wl));
+                double xl = static_cast<double>(wl);
+                if (wl < tc) {
+                    double v0 = get_sm(wl), v1 = get_sm(wl + 1);
+                    if (v1 > v0) xl += std::clamp((half_val - v0) / (v1 - v0), 0.0, 1.0);
+                }
+                double xr = static_cast<double>(wr);
+                if (wr > tc) {
+                    double v0 = get_sm(wr - 1), v1 = get_sm(wr);
+                    if (v0 > v1) xr -= std::clamp((half_val - v1) / (v0 - v1), 0.0, 1.0);
+                }
+                const float fwhm = static_cast<float>(std::max(0.5, xr - xl));
 
                 // Out-of-apex background scale of sm
                 double in_sm = 0.0;
@@ -898,11 +997,13 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
 
                 // Gaussian weights on [w0, w1) and parity-specific weight sums
                 loc_g.resize(static_cast<size_t>(W));
+                loc_g_sq.resize(static_cast<size_t>(W));
                 double gsum_tot = 0.0, gsum_p0 = 0.0, gsum_p1 = 0.0;
                 for (int32_t j = 0; j < W; ++j) {
                     int32_t u = w0 + j;
                     double gv = g_wt[static_cast<size_t>(u - tc + half_w)];
                     loc_g[static_cast<size_t>(j)] = gv;
+                    loc_g_sq[static_cast<size_t>(j)] = g_wt_sq[static_cast<size_t>(u - tc + half_w)];
                     gsum_tot += gv;
                     if (par[static_cast<size_t>(u)] == 0) gsum_p0 += gv; else gsum_p1 += gv;
                 }
@@ -919,16 +1020,22 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
                 f_area_p1.assign(static_cast<size_t>(nf), 0.0);
                 loc_c_dem.assign(static_cast<size_t>(W), 0.0);
                 loc_c_raw.assign(static_cast<size_t>(W), 0.0);
+                loc_c_all_dem.assign(static_cast<size_t>(W), 0.0);
+                loc_c_sec_dem.assign(static_cast<size_t>(W), 0.0);
                 loc_c_p0.assign(static_cast<size_t>(W), 0.0);
                 loc_c_p1.assign(static_cast<size_t>(W), 0.0);
 
                 // Tiny padded buffer for opposite-parity lookup of one fragment at a time
                 double pad_i[80];
                 int n_matched_raw = 0, n_demux = 0, n_apex_both = 0, n_top3_dem = 0;
-                double matched_lfrac_raw = 0.0, matched_lfrac_dem = 0.0;
+                int all_n_matched_raw = 0, all_n_demux = 0, sec_n_demux = 0, sec_n_both = 0;
+                double matched_lfrac_raw = 0.0, matched_lfrac_dem = 0.0, all_mfrac_dem = 0.0;
                 double pll = 0.0, idf_raw = 0.0, idf_dem = 0.0, idf_w = 0.0;
-                double bg_snr_sum = 0.0;
+                double all_idf_dem = 0.0, all_idf_w = 0.0, sec_idf_dem = 0.0, sec_idf_w = 0.0;
+                double bg_snr_sum = 0.0, all_bg_snr_sum = 0.0;
                 double rms_sum = 0.0, w_abs_ppm_sum = 0.0, w_abs_ppm_den = 0.0;
+                double all_wppm_sum = 0.0, all_wppm_den = 0.0, sec_wppm_sum = 0.0, sec_wppm_den = 0.0;
+                double mass_ll_c = 0.0, mass_ll_a = 0.0, tight_frac_c = 0.0;
                 double ppm_tstd_num = 0.0, ppm_tstd_den = 0.0;
                 int strongest_dem_f = -1;
                 double strongest_dem_a = 0.0;
@@ -938,6 +1045,7 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
                 const float* rho_row = scan_rho.data() + static_cast<size_t>(tc) * N_BINS;
 
                 for (int64_t f = 0; f < nf; ++f) {
+                    const bool is_core = (f < nf_core);
                     const int32_t h0 = hit_off[static_cast<size_t>(f)];
                     const int32_t h1 = hit_off[static_cast<size_t>(f + 1)];
                     int32_t in_ex_cnt = 0;
@@ -960,8 +1068,10 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
                     double a_raw = 0.0, a_dem = 0.0, a_p0 = 0.0, a_p1 = 0.0;
                     double ppm_num = 0.0, ppm_den = 0.0;
                     bool apex_hit = false, apex_p0 = false, apex_p1 = false;
-                    const double wf = lib_w[static_cast<size_t>(f)];
-                    const double lf = lib_lin[static_cast<size_t>(f)];
+                    const double wf_all = lib_w[static_cast<size_t>(f)];
+                    const double lf_all = lib_lin[static_cast<size_t>(f)];
+                    const double wf_c = is_core ? core_w[static_cast<size_t>(f)] : 0.0;
+                    const double lf_c = is_core ? core_lin[static_cast<size_t>(f)] : 0.0;
                     for (int32_t j = 0; j < W; ++j) {
                         int32_t u = w0 + j;
                         double gv = loc_g[static_cast<size_t>(j)];
@@ -974,12 +1084,14 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
                             int32_t in = opp_next[static_cast<size_t>(u)];
                             if (in >= w0p && in < w1p) yopp += static_cast<double>(opp_wn[static_cast<size_t>(u)]) * pad_i[in - w0p];
                             yd = std::min(yo, yopp);
-                            if (par[static_cast<size_t>(u)] == 0) {
-                                loc_c_p0[static_cast<size_t>(j)] += wf * std::sqrt(yo);
-                                loc_c_p1[static_cast<size_t>(j)] += wf * std::sqrt(yopp);
-                            } else {
-                                loc_c_p1[static_cast<size_t>(j)] += wf * std::sqrt(yo);
-                                loc_c_p0[static_cast<size_t>(j)] += wf * std::sqrt(yopp);
+                            if (is_core) {
+                                if (par[static_cast<size_t>(u)] == 0) {
+                                    loc_c_p0[static_cast<size_t>(j)] += wf_c * std::sqrt(yo);
+                                    loc_c_p1[static_cast<size_t>(j)] += wf_c * std::sqrt(yopp);
+                                } else {
+                                    loc_c_p1[static_cast<size_t>(j)] += wf_c * std::sqrt(yo);
+                                    loc_c_p0[static_cast<size_t>(j)] += wf_c * std::sqrt(yopp);
+                                }
                             }
                         }
                         loc_raw[static_cast<size_t>(f * W + j)] = yo;
@@ -988,7 +1100,7 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
                         a_dem += gv * yd;
                         if (par[static_cast<size_t>(u)] == 0) a_p0 += gv * yo; else a_p1 += gv * yo;
                         if (yo > 0.0) {
-                            loc_c_raw[static_cast<size_t>(j)] += wf * std::sqrt(yo);
+                            if (is_core) loc_c_raw[static_cast<size_t>(j)] += wf_c * std::sqrt(yo);
                             int32_t dt = std::abs(u - tc);
                             if (dt <= 1) apex_hit = true;
                             if (dt <= 2) {
@@ -999,48 +1111,79 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
                             }
                         }
                         if (yd > 0.0) {
-                            loc_c_dem[static_cast<size_t>(j)] += wf * std::sqrt(yd);
+                            double sqd = std::sqrt(yd);
+                            loc_c_all_dem[static_cast<size_t>(j)] += wf_all * sqd;
+                            if (is_core) loc_c_dem[static_cast<size_t>(j)] += wf_c * sqd;
+                            else loc_c_sec_dem[static_cast<size_t>(j)] += wf_all * sqd;
                         }
                     }
-                    // Normalized parity mean intensity (removes parity-centering imbalance at tc)
                     double n_p0 = a_p0 * inv_gp0;
                     double n_p1 = a_p1 * inv_gp1;
                     f_area_raw[static_cast<size_t>(f)] = a_raw;
                     f_area_dem[static_cast<size_t>(f)] = a_dem;
                     f_area_p0[static_cast<size_t>(f)] = n_p0;
                     f_area_p1[static_cast<size_t>(f)] = n_p1;
+                    bool both_hit = is_staggered ? (apex_p0 && apex_p1) : apex_hit;
 
+                    const int32_t out_cnt = std::max<int32_t>(0, f_tot_cnt[static_cast<size_t>(f)] - in_ex_cnt);
+                    const double out_int = std::max(0.0, f_tot_int[static_cast<size_t>(f)] - in_ex_int);
+                    const double p_occ = std::clamp((static_cast<double>(out_cnt) + 0.5) / (static_cast<double>(n_out_scans) + 1.0), 1e-6, 0.999999);
+                    const double bg_mean = out_int / static_cast<double>(n_out_scans);
+                    const double info_occ = -std::log(p_occ);
+                    const double miss_occ = 0.25 * std::log(1.0 - p_occ);
+                    const double bsnr_f = (a_dem > 0.0) ? std::log1p((a_dem / std::max(gsum_tot, 1e-12)) / std::max(bg_mean, 1.0)) : 0.0;
+                    const double abs_pe = (ppm_den > 0.0) ? std::abs(ppm_num / ppm_den) : -1.0;
+
+                    if (apex_hit) ++all_n_matched_raw;
+                    if (a_dem > 0.0) {
+                        ++all_n_demux;
+                        all_mfrac_dem += lf_all;
+                        all_idf_dem += info_occ;
+                        all_idf_w += lf_all * info_occ;
+                        all_bg_snr_sum += lf_all * bsnr_f;
+                        if (abs_pe >= 0.0) {
+                            all_wppm_sum += lf_all * abs_pe; all_wppm_den += lf_all;
+                            double zs = abs_pe * inv_ms2_sig;
+                            mass_ll_a -= lf_all * std::log1p(0.25 * zs * zs);
+                        }
+                    } else {
+                        all_idf_dem += miss_occ;
+                    }
+
+                    if (!is_core) {
+                        if (a_dem > 0.0) {
+                            ++sec_n_demux;
+                            sec_idf_dem += info_occ;
+                            sec_idf_w += lf_all * info_occ;
+                            if (abs_pe >= 0.0) { sec_wppm_sum += lf_all * abs_pe; sec_wppm_den += lf_all; }
+                        } else {
+                            sec_idf_dem += miss_occ;
+                        }
+                        if (both_hit) ++sec_n_both;
+                        continue;
+                    }
+
+                    // Core (top-6) features — never diluted by weak #7..#12 fragments
                     if (is_staggered && (n_p0 > 0.0 || n_p1 > 0.0)) {
                         ratio_vec.push_back(std::min(n_p0, n_p1) / std::max(n_p0, n_p1));
                         if (n_p0 > 0.0 && n_p1 > 0.0) {
                             log_ratio_vec.push_back(std::log(n_p0 / n_p1));
                         }
                     }
-
-                    // Out-of-apex exact empirical strip occupancy & background intensity
-                    const int32_t out_cnt = std::max<int32_t>(0, f_tot_cnt[static_cast<size_t>(f)] - in_ex_cnt);
-                    const double out_int = std::max(0.0, f_tot_int[static_cast<size_t>(f)] - in_ex_int);
-                    const double p_occ = std::clamp((static_cast<double>(out_cnt) + 0.5) / (static_cast<double>(n_out_scans) + 1.0), 1e-6, 0.999999);
-                    const double bg_mean = out_int / static_cast<double>(n_out_scans);
-                    const double info_occ = -std::log(p_occ);
-
-                    // 100-Da Poisson LL
                     const double tmz = frag_mz[fo + f] * (1.0 + ms2_shift_ppm * 1e-6);
                     const int b = std::clamp(static_cast<int>(tmz / BIN_W), 0, N_BINS - 1);
                     const double tol = std::max(0.0015, tmz * ms2_tol_ppm * 1e-6);
                     const double lam = 2.0 * tol * static_cast<double>(rho_row[b]);
                     const double p_hit = std::clamp(-std::expm1(-std::min(lam, 50.0)), 1e-9, 0.999999);
-
                     if (apex_hit) {
                         ++n_matched_raw;
-                        matched_lfrac_raw += lf;
+                        matched_lfrac_raw += lf_c;
                         pll += -std::log(p_hit);
                         idf_raw += info_occ;
                         double pe = (ppm_den > 0.0) ? (ppm_num / ppm_den) : 0.0;
                         double ne = pe / ms2_tol_eff;
                         rms_sum += ne * ne;
                         ppms.push_back(pe);
-                        // Within-fragment temporal ppm jitter near apex
                         double j_num = 0.0, j_den = 0.0;
                         int j_cnt = 0;
                         for (int32_t j = 0; j < W; ++j) {
@@ -1053,47 +1196,47 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
                             }
                         }
                         if (j_cnt >= 2 && j_den > 0.0) {
-                            ppm_tstd_num += lf * (j_num / j_den);
-                            ppm_tstd_den += lf;
+                            ppm_tstd_num += lf_c * (j_num / j_den);
+                            ppm_tstd_den += lf_c;
                         }
                     } else {
                         pll += 0.25 * std::log(1.0 - p_hit);
-                        idf_raw += 0.25 * std::log(1.0 - p_occ);
+                        idf_raw += miss_occ;
                     }
-                    if (is_staggered ? (apex_p0 && apex_p1) : apex_hit) {
-                        ++n_apex_both;
-                    }
+                    if (both_hit) ++n_apex_both;
                     if (a_dem > 0.0) {
                         ++n_demux;
-                        matched_lfrac_dem += lf;
+                        matched_lfrac_dem += lf_c;
                         if (f < 3) ++n_top3_dem;
                         idf_dem += info_occ;
-                        idf_w += lf * info_occ;
-                        bg_snr_sum += lf * std::log1p((a_dem / std::max(gsum_tot, 1e-12)) / std::max(bg_mean, 1.0));
-                        if (ppm_den > 0.0) {
-                            w_abs_ppm_sum += lf * std::abs(ppm_num / ppm_den);
-                            w_abs_ppm_den += lf;
+                        idf_w += lf_c * info_occ;
+                        bg_snr_sum += lf_c * bsnr_f;
+                        if (abs_pe >= 0.0) {
+                            w_abs_ppm_sum += lf_c * abs_pe; w_abs_ppm_den += lf_c;
+                            double zs = abs_pe * inv_ms2_sig;
+                            mass_ll_c -= lf_c * std::log1p(0.25 * zs * zs);
+                            tight_frac_c += lf_c / (1.0 + 0.25 * zs * zs);
                         }
                         if (a_dem > strongest_dem_a) {
                             strongest_dem_a = a_dem;
                             strongest_dem_f = static_cast<int>(f);
                         }
                     } else {
-                        idf_dem += 0.25 * std::log(1.0 - p_occ);
+                        idf_dem += miss_occ;
                     }
                 }
-                if (n_matched_raw < 2) continue;
+                if (all_n_matched_raw < min_frag_req || n_matched_raw < 1) continue;
 
-                // Spectral similarity metrics (raw & demux)
+                // Spectral similarity metrics: core (0..nf_core-1) & full (0..nf-1)
                 double tot_raw = 0.0, tot_dem = 0.0;
                 double dot_sr = 0.0, n_sr = 0.0;
                 double dot_sd = 0.0, n_sd = 0.0;
                 double dot_ld = 0.0, n_ld = 0.0, n_ll = 0.0;
-                for (int64_t f = 0; f < nf; ++f) {
+                for (int64_t f = 0; f < nf_core; ++f) {
                     double ar = f_area_raw[static_cast<size_t>(f)];
                     double ad = f_area_dem[static_cast<size_t>(f)];
-                    double wf = lib_w[static_cast<size_t>(f)];
-                    double lf = lib_lin[static_cast<size_t>(f)];
+                    double wf = core_w[static_cast<size_t>(f)];
+                    double lf = core_lin[static_cast<size_t>(f)];
                     tot_raw += ar; tot_dem += ad;
                     dot_sr += wf * std::sqrt(ar); n_sr += ar;
                     dot_sd += wf * std::sqrt(ad); n_sd += ad;
@@ -1105,54 +1248,75 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
                 const double lcos_dem = (n_sd > 0.0) ? std::clamp(dot_sd / std::sqrt(n_sd), 0.0, 1.0) : 0.0;
                 const double lcos_lin = (n_ld > 0.0 && n_ll > 0.0) ? std::clamp(dot_ld / std::sqrt(n_ld * n_ll), 0.0, 1.0) : 0.0;
 
-                // Log-space cosine & sqrt-space mean-centered Pearson & Spearman & clipped & drop-top1-interferer
+                double tot_all_dem = tot_dem;
+                double a_dot_sd = 0.0, a_n_sd = 0.0, a_dot_ld = 0.0, a_n_ld = 0.0, a_n_ll = 0.0;
+                for (int64_t f = 0; f < nf; ++f) {
+                    if (f >= nf_core) {
+                        tot_all_dem += f_area_dem[static_cast<size_t>(f)];
+                    }
+                    double ad = f_area_dem[static_cast<size_t>(f)];
+                    double wf = lib_w[static_cast<size_t>(f)];
+                    double lf = lib_lin[static_cast<size_t>(f)];
+                    a_dot_sd += wf * std::sqrt(ad); a_n_sd += ad;
+                    a_dot_ld += lf * ad; a_n_ld += ad * ad; a_n_ll += lf * lf;
+                }
+                const double all_lcos_dem = (a_n_sd > 0.0) ? std::clamp(a_dot_sd / std::sqrt(a_n_sd), 0.0, 1.0) : 0.0;
+                const double all_lcos_lin = (a_n_ld > 0.0 && a_n_ll > 0.0) ? std::clamp(a_dot_ld / std::sqrt(a_n_ld * a_n_ll), 0.0, 1.0) : 0.0;
+                double all_lcos_log = 0.0;
+                if (tot_all_dem > 0.0) {
+                    double d_lg = 0.0, na_lg = 0.0, nl_lg = 0.0;
+                    for (int64_t f = 0; f < nf; ++f) {
+                        double la = std::log1p(100.0 * f_area_dem[static_cast<size_t>(f)] / tot_all_dem);
+                        double ll = std::log1p(100.0 * lib_lin[static_cast<size_t>(f)]);
+                        d_lg += la * ll; na_lg += la * la; nl_lg += ll * ll;
+                    }
+                    if (na_lg > 0.0 && nl_lg > 0.0) all_lcos_log = std::clamp(d_lg / std::sqrt(na_lg * nl_lg), 0.0, 1.0);
+                }
+
+                // Core log-space cosine, Pearson, Spearman, clipped, and drop-top1-interferer
                 double lcos_log = 0.0, lpear = 0.0, lspear = 0.0, lcos_clip = 0.0, lcos_notop1 = lcos_dem;
                 if (tot_dem > 0.0) {
                     double d_lg = 0.0, na_lg = 0.0, nl_lg = 0.0;
                     double obs_sq[16], obs_d[16], lib_d[16];
-                    int64_t m_cap = nf < 16 ? nf : 16;
+                    int64_t m_cap = nf_core < 16 ? nf_core : 16;
                     tmp_vec.clear();
-                    for (int64_t f = 0; f < nf; ++f) {
+                    for (int64_t f = 0; f < nf_core; ++f) {
                         double ad = f_area_dem[static_cast<size_t>(f)];
-                        double lf = lib_lin[static_cast<size_t>(f)];
+                        double lf = core_lin[static_cast<size_t>(f)];
                         double la = std::log1p(100.0 * ad / tot_dem);
                         double ll = std::log1p(100.0 * lf);
                         d_lg += la * ll; na_lg += la * la; nl_lg += ll * ll;
-                        if (f < m_cap) {
-                            obs_sq[f] = std::sqrt(ad);
-                            obs_d[f] = ad;
-                            lib_d[f] = lf;
-                        }
+                        obs_sq[f] = std::sqrt(ad);
+                        obs_d[f] = ad;
+                        lib_d[f] = lf;
                         if (ad > 0.0 && lf > 1e-6) tmp_vec.push_back(ad / lf);
                     }
                     if (na_lg > 0.0 && nl_lg > 0.0) lcos_log = std::clamp(d_lg / std::sqrt(na_lg * nl_lg), 0.0, 1.0);
-                    lpear = dia_detail::pearson_corr(obs_sq, lib_w.data(), m_cap);
+                    lpear = dia_detail::pearson_corr(obs_sq, core_w.data(), m_cap);
                     lspear = dia_detail::spearman_small(obs_d, lib_d, m_cap);
 
                     if (!tmp_vec.empty()) {
                         double med_scale = dia_detail::median_inplace(tmp_vec);
-                        // Clipped cosine (cap additive positive interference at med_scale * lf)
                         double dc = 0.0, nc = 0.0;
                         int worst_f = -1;
                         double worst_exc = 0.0;
-                        for (int64_t f = 0; f < nf; ++f) {
+                        for (int64_t f = 0; f < nf_core; ++f) {
                             double ad = f_area_dem[static_cast<size_t>(f)];
-                            double lf = lib_lin[static_cast<size_t>(f)];
+                            double lf = core_lin[static_cast<size_t>(f)];
                             double cap = med_scale * lf;
                             double ac = std::min(ad, cap);
-                            dc += lib_w[static_cast<size_t>(f)] * std::sqrt(ac);
+                            dc += core_w[static_cast<size_t>(f)] * std::sqrt(ac);
                             nc += ac;
                             double exc = ad - cap;
                             if (exc > worst_exc) { worst_exc = exc; worst_f = static_cast<int>(f); }
                         }
                         if (nc > 0.0) lcos_clip = std::clamp(dc / std::sqrt(nc), 0.0, 1.0);
-                        // Drop single most positively interfered fragment (when nf >= 3)
-                        if (worst_f >= 0 && nf >= 3) {
+                        if (worst_f >= 0 && nf_core >= 3) {
                             double dn = 0.0, nn = 0.0, ln = 0.0;
-                            for (int64_t f = 0; f < nf; ++f) {
+                            for (int64_t f = 0; f < nf_core; ++f) {
                                 if (static_cast<int>(f) == worst_f) continue;
                                 double ad = f_area_dem[static_cast<size_t>(f)];
-                                double wf = lib_w[static_cast<size_t>(f)];
+                                double wf = core_w[static_cast<size_t>(f)];
                                 dn += wf * std::sqrt(ad);
                                 nn += ad;
                                 ln += wf * wf;
@@ -1162,15 +1326,15 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
                     }
                 }
 
-                // Staggered cycle-consistency metrics
+                // Staggered cycle-consistency metrics (core)
                 double stag_ar = 0.0, stag_mr = 0.0, stag_sc = 0.0, stag_lmad = 0.0, stag_tc = 0.0;
                 const double stag_df = (tot_raw > 0.0) ? std::clamp(tot_dem / tot_raw, 0.0, 1.0) : 0.0;
                 if (is_staggered) {
                     double mn_s = 0.0, mx_s = 0.0, d01 = 0.0, n0 = 0.0, n1 = 0.0;
-                    for (int64_t f = 0; f < nf; ++f) {
+                    for (int64_t f = 0; f < nf_core; ++f) {
                         double a0 = f_area_p0[static_cast<size_t>(f)];
                         double a1 = f_area_p1[static_cast<size_t>(f)];
-                        double wf = lib_w[static_cast<size_t>(f)];
+                        double wf = core_w[static_cast<size_t>(f)];
                         mn_s += wf * std::min(a0, a1);
                         mx_s += wf * std::max(a0, a1);
                         d01 += std::sqrt(a0 * a1);
@@ -1202,9 +1366,9 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
                 double cr_sum = 0.0, cr_wsum = 0.0;
                 const double* base_c = (tot_dem > 0.0) ? loc_c_dem.data() : loc_c_raw.data();
                 const double* base_x = (tot_dem > 0.0) ? loc_dem.data() : loc_raw.data();
-                for (int64_t f = 0; f < nf; ++f) {
-                    const double wf = lib_w[static_cast<size_t>(f)];
-                    const double lf = lib_lin[static_cast<size_t>(f)];
+                for (int64_t f = 0; f < nf_core; ++f) {
+                    const double wf = core_w[static_cast<size_t>(f)];
+                    const double lf = core_lin[static_cast<size_t>(f)];
                     double fn = 0.0, on = 0.0, fd = 0.0;
                     for (int32_t j = 0; j < W; ++j) {
                         double fv = std::sqrt(base_x[static_cast<size_t>(f * W + j)]);
@@ -1222,7 +1386,6 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
                         tmp_vec.push_back(pc);
                         cp_sum += lf * pc; cp_wsum += lf;
                     }
-                    // Raw leave-one-out Pearson
                     double rfn = 0.0, ron = 0.0;
                     for (int32_t j = 0; j < W; ++j) {
                         double fv = std::sqrt(loc_raw[static_cast<size_t>(f * W + j)]);
@@ -1242,10 +1405,36 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
                 const double cp_wmean = (cp_wsum > 0.0) ? (cp_sum / cp_wsum) : 0.0;
                 const double cr_wmean = (cr_wsum > 0.0) ? (cr_sum / cr_wsum) : 0.0;
 
+                // Full-spectrum & secondary-tier co-elution against core composite trace
+                double all_cp_sum = 0.0, all_cp_wsum = 0.0, sec_cp_val = 0.0;
+                if (nf > nf_core && tot_all_dem > 0.0) {
+                    for (int64_t f = 0; f < nf; ++f) {
+                        if (f_area_dem[static_cast<size_t>(f)] <= 0.0) continue;
+                        double wf = lib_w[static_cast<size_t>(f)];
+                        double lf = lib_lin[static_cast<size_t>(f)];
+                        double fn = 0.0, on = 0.0;
+                        for (int32_t j = 0; j < W; ++j) {
+                            double fv = std::sqrt(loc_dem[static_cast<size_t>(f * W + j)]);
+                            double ov = std::max(0.0, loc_c_all_dem[static_cast<size_t>(j)] - wf * fv);
+                            loc_tr_a[static_cast<size_t>(j)] = fv;
+                            loc_other[static_cast<size_t>(j)] = ov;
+                            fn += fv * fv; on += ov * ov;
+                        }
+                        if (fn > 1e-24 && on > 1e-24) {
+                            all_cp_sum += lf * dia_detail::pearson_corr(loc_tr_a.data(), loc_other.data(), W);
+                            all_cp_wsum += lf;
+                        }
+                    }
+                    if (sec_n_demux > 0) {
+                        sec_cp_val = dia_detail::pearson_corr(loc_c_sec_dem.data(), base_c, W);
+                    }
+                }
+                const double all_cp_wmean = (nf > nf_core) ? ((all_cp_wsum > 0.0) ? (all_cp_sum / all_cp_wsum) : 0.0) : cp_wmean;
+
                 // Pairwise Pearson among top-3 library fragments (demux)
                 double cp_top3 = 0.0;
                 int cp_top3_cnt = 0;
-                const int64_t n_t3 = std::min<int64_t>(nf, 3);
+                const int64_t n_t3 = std::min<int64_t>(nf_core, 3);
                 loc_tr_b.resize(static_cast<size_t>(W));
                 for (int64_t a = 0; a < n_t3; ++a) {
                     if (f_area_dem[static_cast<size_t>(a)] <= 0.0) continue;
@@ -1259,21 +1448,35 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
                 }
                 if (cp_top3_cnt > 0) cp_top3 /= static_cast<double>(cp_top3_cnt);
 
-                // Co-elution-weighted demux library cosine
+                // Co-elution-weighted demux library cosine (core)
                 double lcos_coel = 0.0;
                 if (tot_dem > 0.0) {
                     double dc = 0.0, nc = 0.0;
-                    for (int64_t f = 0; f < nf; ++f) {
+                    for (int64_t f = 0; f < nf_core; ++f) {
                         double cw = std::max(0.0, f_coel_p[static_cast<size_t>(f)]);
                         double ac = f_area_dem[static_cast<size_t>(f)] * cw;
-                        dc += lib_w[static_cast<size_t>(f)] * std::sqrt(ac);
+                        dc += core_w[static_cast<size_t>(f)] * std::sqrt(ac);
                         nc += ac;
                     }
                     if (nc > 0.0) lcos_coel = std::clamp(dc / std::sqrt(nc), 0.0, 1.0);
                 }
 
-                // Apex Gaussian shape correlation & left-right symmetry
-                const double gauss_corr = dia_detail::pearson_corr(base_c, loc_g.data(), W);
+                // Apex-scan spectral consistency vs Gaussian-weighted apex area (core)
+                double apex_spec_cos = 0.0;
+                {
+                    const int32_t cj = tc - w0;
+                    double ds = 0.0, ns1 = 0.0, ns2 = 0.0;
+                    for (int64_t f = 0; f < nf_core; ++f) {
+                        double v1 = base_x[static_cast<size_t>(f * W + cj)];
+                        double v2 = (tot_dem > 0.0) ? f_area_dem[static_cast<size_t>(f)] : f_area_raw[static_cast<size_t>(f)];
+                        ds += std::sqrt(v1 * v2);
+                        ns1 += v1; ns2 += v2;
+                    }
+                    if (ns1 > 0.0 && ns2 > 0.0) apex_spec_cos = std::clamp(ds / std::sqrt(ns1 * ns2), 0.0, 1.0);
+                }
+
+                // Apex Gaussian shape correlation (sqrt-space Gaussian!) & left-right symmetry
+                const double gauss_corr = dia_detail::pearson_corr(base_c, loc_g_sq.data(), W);
                 double peak_sym = 0.0;
                 int32_t sym_r = std::min(tc - w0, (w1 - 1) - tc);
                 if (sym_r >= 3) {
@@ -1285,10 +1488,12 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
                     peak_sym = dia_detail::pearson_corr(loc_tr_a.data(), loc_tr_b.data(), sym_r);
                 }
 
-                // MS1 envelope & MS1-MS2 / M0-M+1 co-elution from pre-queried sparse MS1 hits
+                // MS1 envelope & MS1-MS2 / M0-M+1 co-elution & temporal ppm stability
                 double ms1_cos = 0.0, ms1_ppm = 0.0, ms1_area = 0.0, ms1_ms2 = 0.0, ms1_ic = 0.0, ms1_m1f = 0.0, ms1_bsnr = 0.0;
+                double ms1_ppm_tstd = 1.0, ms1_m1_err = 1.0, ms1_m0_fsc = 0.0, ms1_m1_fsc = 0.0;
                 if (do_ms1) {
                     for (int k = 0; k < 4; ++k) loc_ms1[k].assign(static_cast<size_t>(W), 0.0);
+                    loc_ms1_ppm.assign(static_cast<size_t>(W), 0.0);
                     const int32_t mw0 = win_to_ms1[static_cast<size_t>(w0)];
                     const int32_t mw1 = win_to_ms1[static_cast<size_t>(w1 - 1)];
                     const int32_t mex0 = win_to_ms1[static_cast<size_t>(ex0)];
@@ -1306,6 +1511,7 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
                                 if (win_to_ms1[static_cast<size_t>(w0 + j)] == mh.lt) {
                                     loc_ms1[k][static_cast<size_t>(j)] = static_cast<double>(mh.inten);
                                     if (k == 1) {
+                                        loc_ms1_ppm[static_cast<size_t>(j)] = static_cast<double>(mh.ppm);
                                         double pw = loc_g[static_cast<size_t>(j)] * std::sqrt(static_cast<double>(mh.inten));
                                         m0_ppm_num += pw * static_cast<double>(mh.ppm);
                                         m0_ppm_den += pw;
@@ -1315,16 +1521,42 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
                         }
                     }
                     double ma[4] = {0.0, 0.0, 0.0, 0.0};
+                    int m0_sc = 0, m1_sc = 0;
                     for (int32_t j = 0; j < W; ++j) {
                         double gv = loc_g[static_cast<size_t>(j)];
                         for (int k = 0; k < 4; ++k) ma[k] += gv * loc_ms1[k][static_cast<size_t>(j)];
+                        if (loc_ms1[1][static_cast<size_t>(j)] > 0.0) ++m0_sc;
+                        if (loc_ms1[2][static_cast<size_t>(j)] > 0.0) ++m1_sc;
                     }
+                    ms1_m0_fsc = static_cast<double>(m0_sc) / static_cast<double>(W);
+                    ms1_m1_fsc = static_cast<double>(m1_sc) / static_cast<double>(W);
                     double nobs = std::sqrt(ma[1] * ma[1] + ma[2] * ma[2] + ma[3] * ma[3]);
                     if (nobs > 0.0) {
                         ms1_cos = std::clamp((ma[1] * theo_iso[0] + ma[2] * theo_iso[1] + ma[3] * theo_iso[2]) / nobs, 0.0, 1.0);
                     }
+                    if (ma[1] > 0.0 && theo_iso[0] > 0.0) {
+                        ms1_m1_err = std::min(3.0, std::abs((ma[2] / ma[1]) - (theo_iso[1] / theo_iso[0])));
+                    }
                     ms1_area = ma[1] + ma[2];
-                    if (m0_ppm_den > 0.0) ms1_ppm = m0_ppm_num / m0_ppm_den;
+                    if (m0_ppm_den > 0.0) {
+                        ms1_ppm = m0_ppm_num / m0_ppm_den;
+                        double jn = 0.0, jd = 0.0;
+                        int jc = 0;
+                        int32_t last_mlt = -1;
+                        for (int32_t j = 0; j < W; ++j) {
+                            if (loc_ms1[1][static_cast<size_t>(j)] > 0.0) {
+                                int32_t mlt = win_to_ms1[static_cast<size_t>(w0 + j)];
+                                if (mlt != last_mlt) {
+                                    last_mlt = mlt;
+                                    double pw = loc_g[static_cast<size_t>(j)];
+                                    jn += pw * std::abs(loc_ms1_ppm[static_cast<size_t>(j)] - ms1_ppm);
+                                    jd += pw;
+                                    ++jc;
+                                }
+                            }
+                        }
+                        if (jc >= 2 && jd > 0.0) ms1_ppm_tstd = std::min(2.0, (jn / jd) / ms1_tol_eff);
+                    }
                     if (ma[0] + ma[1] > 0.0) ms1_m1f = ma[0] / (ma[0] + ma[1]);
                     if (ma[1] > 0.0) {
                         for (int32_t j = 0; j < W; ++j) loc_tr_a[static_cast<size_t>(j)] = std::sqrt(loc_ms1[1][static_cast<size_t>(j)]);
@@ -1359,7 +1591,7 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
                 h.n_frag_matched = static_cast<double>(n_matched_raw);
                 h.n_frag_demux = static_cast<double>(n_demux);
                 h.n_frag_apex_both = static_cast<double>(n_apex_both);
-                h.frac_frag_demux = static_cast<double>(n_demux) * inv_nf;
+                h.frac_frag_demux = static_cast<double>(n_demux) * inv_nf_core;
                 h.matched_lib_frac_raw = matched_lfrac_raw;
                 h.matched_lib_frac_demux = matched_lfrac_dem;
                 h.n_top3_demux = static_cast<double>(n_top3_dem);
@@ -1414,9 +1646,9 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
                 tmp_vec.clear();
                 double fc_num[16], fc_w[16];
                 int fc_cnt = 0;
-                for (int64_t f = 0; f < nf; ++f) {
+                for (int64_t f = 0; f < nf_core; ++f) {
                     double ad = (tot_dem > 0.0) ? f_area_dem[static_cast<size_t>(f)] : f_area_raw[static_cast<size_t>(f)];
-                    double lf = lib_lin[static_cast<size_t>(f)];
+                    double lf = core_lin[static_cast<size_t>(f)];
                     if (ad > 0.0 && lf > 1e-6) tmp_vec.push_back(std::log(ad / lf));
                     if (ad > 0.0 && fc_cnt < 16) {
                         double tn = 0.0, td = 0.0;
@@ -1532,7 +1764,7 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
                     x_sc = static_cast<double>(max_b + max_y) / static_cast<double>(std::max<int32_t>(1, 2 * (xby_seq_len - 1)));
                     if (x_g_area > 0.0) {
                         x_coel = dia_detail::pearson_corr(loc_xby_tr.data(), base_c, W);
-                        x_gauss = dia_detail::pearson_corr(loc_xby_tr.data(), loc_g.data(), W);
+                        x_gauss = dia_detail::pearson_corr(loc_xby_tr.data(), loc_g_sq.data(), W);
                     }
                     if (nh_ex > 0) x_ppm_rms = std::sqrt(x_ppm_sq / static_cast<double>(nh_ex));
                     x_ifrac = (g_tic > 1e-12) ? std::clamp((tot_raw + x_g_area) / g_tic, 0.0, 1.0) : 0.0;
@@ -1557,12 +1789,46 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
                 h.nnls_interf_frac = 0.0;
                 h.nnls_r2_gain = cos_use * cos_use;
                 h.nnls_n_comp = 0.0;
+                h.all_lib_cos_demux = all_lcos_dem;
+                h.all_lib_cos_lin_demux = all_lcos_lin;
+                h.all_lib_cos_log_demux = all_lcos_log;
+                h.all_n_matched = static_cast<double>(all_n_matched_raw);
+                h.all_n_demux = static_cast<double>(all_n_demux);
+                h.all_matched_lib_frac_demux = all_mfrac_dem;
+                h.all_idf_dem = all_idf_dem;
+                h.all_idf_w = all_idf_w;
+                h.all_coel_p_wmean = all_cp_wmean;
+                h.all_frag_bg_snr = all_bg_snr_sum;
+                h.all_w_abs_ppm = (all_wppm_den > 0.0) ? (all_wppm_sum / (all_wppm_den * ms2_tol_eff)) : 1.0;
+                h.sec_n_demux = static_cast<double>(sec_n_demux);
+                h.sec_n_both = static_cast<double>(sec_n_both);
+                h.sec_idf_dem = sec_idf_dem;
+                h.sec_idf_w = sec_idf_w;
+                h.sec_coel_p = sec_cp_val;
+                h.sec_w_abs_ppm = (sec_wppm_den > 0.0) ? (sec_wppm_sum / (sec_wppm_den * ms2_tol_eff)) : 1.0;
+                h.ms1_ppm_trace_std = ms1_ppm_tstd;
+                h.ms1_iso_m1_err = ms1_m1_err;
+                h.ms1_m0_frac_scans = ms1_m0_fsc;
+                h.ms1_m1_frac_scans = ms1_m1_fsc;
+                h.coel_apex_spec_cos = apex_spec_cos;
+                h.frag_mass_ll = mass_ll_c;
+                h.all_frag_mass_ll = mass_ll_a;
+                h.frag_tight_frac = tight_frac_c;
+                h.comp_n_unshared = static_cast<double>(n_demux);
+                h.comp_frac_unshared = matched_lfrac_dem;
+                h.comp_n_shared_stronger = 0.0;
+                h.comp_score_gap = 20.0;
                 h.local_pi = static_cast<int32_t>(pi);
-                h.rank_score = idf_dem + 6.0 * cos_use + 4.0 * cp_wmean + 2.0 * gauss_corr
-                               + 0.5 * snr + 2.0 * ms1_cos + 2.0 * ms1_ms2 + stag_bonus
-                               - 1.5 * f_rt_disp + 0.3 * x_nb + 1.5 * x_sc + 1.5 * std::max(0.0, x_coel);
-                for (int64_t f = 0; f < std::min<int64_t>(nf, 8); ++f) {
-                    h.frag_areas[f] = (tot_dem > 0.0) ? f_area_dem[static_cast<size_t>(f)] : f_area_raw[static_cast<size_t>(f)];
+                // Shift-invariant initial composite ranking score (used before group-CV rescoring)
+                h.rank_score = idf_dem + 2.0 * sec_idf_w + 5.0 * cos_use + 2.5 * lcos_log
+                               + 4.0 * cp_wmean + 1.0 * all_cp_wmean + 0.5 * gauss_corr
+                               + 0.5 * snr + 2.0 * ms1_cos + 2.0 * ms1_ms2 + 1.5 * ms1_ic + stag_bonus
+                               - 1.5 * f_rt_disp - 2.0 * (h.frag_mad_ppm / ms2_tol_eff)
+                               - 1.0 * h.frag_ppm_trace_std - 0.3 * lrmad
+                               + 0.3 * x_nb + 1.5 * x_sc + 1.5 * std::max(0.0, x_coel)
+                               + 1.0 * std::max(0.0, sec_cp_val);
+                for (int64_t f = 0; f < std::min<int64_t>(nf, 12); ++f) {
+                    h.frag_areas[f] = static_cast<float>((tot_dem > 0.0) ? f_area_dem[static_cast<size_t>(f)] : f_area_raw[static_cast<size_t>(f)]);
                 }
                 out_vec.push_back(h);
             }
@@ -1577,6 +1843,7 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
 
     // Joint chimeric NNLS fragment deconvolution (Lawson-Hanson) over co-eluting fragment-sharing peaks.
     // Strictly blind to target/decoy labels; excludes same pair_id to preserve exact Multi-Knockoff+ symmetry.
+    (void)prec_pred_rt; (void)rt_sigma;
     if (run_nnls && prec_pair_id != nullptr && out.size() >= 2) {
         const size_t H = out.size();
         // Estimate chromatographic peak width in minutes from win_rt spacing
@@ -1592,12 +1859,20 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
         const double inv_4sig2 = 0.25 / (sig_rt_min * sig_rt_min);
         const double rt_rad_min = 2.5 * sig_rt_min;
 
-        // Symmetric empirical competitor threshold: med + 1.5 * MAD of rank_score among n_frag_matched >= 3 peaks
+        const bool use_rt_adj = (prec_pred_rt != nullptr && rt_sigma > 0.05);
+        std::vector<double> adj_rank(H, 0.0);
         std::vector<double> rscores;
         rscores.reserve(H / 2);
         for (size_t i = 0; i < H; ++i) {
-            if (out[i].n_frag_matched >= 3.0) rscores.push_back(out[i].rank_score);
+            double sc = out[i].rank_score;
+            if (use_rt_adj) {
+                double rz = std::abs(static_cast<double>(out[i].rt_apex - prec_pred_rt[out[i].local_pi])) / rt_sigma;
+                sc -= 1.5 * std::min(12.0, rz);
+            }
+            adj_rank[i] = sc;
+            if (out[i].all_n_matched >= 3.0) rscores.push_back(sc);
         }
+        // Symmetric empirical competitor threshold: med + 1.5 * MAD of RT-adjusted rank_score
         double comp_thr = -1e30;
         if (rscores.size() >= 20) {
             double med = dia_detail::median_inplace(rscores);
@@ -1608,20 +1883,20 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
         std::vector<int32_t> comp_hits;
         comp_hits.reserve(rscores.size() / 4 + 16);
         for (size_t i = 0; i < H; ++i) {
-            if (out[i].n_frag_matched >= 3.0 && out[i].rank_score >= comp_thr && out[i].xic_area > 0.0) {
+            if (out[i].all_n_matched >= 3.0 && adj_rank[i] >= comp_thr && out[i].xic_area > 0.0) {
                 comp_hits.push_back(static_cast<int32_t>(i));
             }
         }
         if (!comp_hits.empty()) {
             struct CompFrag { double fmz; int32_t c_pos; uint8_t f_slot; };
             std::vector<CompFrag> cfrags;
-            cfrags.reserve(comp_hits.size() * 6);
+            cfrags.reserve(comp_hits.size() * 8);
             for (size_t cp = 0; cp < comp_hits.size(); ++cp) {
                 const auto& ch = out[static_cast<size_t>(comp_hits[cp])];
                 int64_t fo = frag_offsets[ch.local_pi];
-                int64_t nf = std::min<int64_t>(8, frag_offsets[ch.local_pi + 1] - fo);
+                int64_t nf = std::min<int64_t>(12, frag_offsets[ch.local_pi + 1] - fo);
                 for (int64_t f = 0; f < nf; ++f) {
-                    if (ch.frag_areas[f] > 0.0) {
+                    if (ch.frag_areas[f] > 0.0f) {
                         cfrags.push_back(CompFrag{frag_mz[fo + f], static_cast<int32_t>(cp), static_cast<uint8_t>(f)});
                     }
                 }
@@ -1633,7 +1908,7 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
             });
 
             // Write cleaned areas into separate buffer so parallel reads of out[c].frag_areas are race-free!
-            std::vector<std::array<double, 8>> clean_areas(H);
+            std::vector<std::array<float, 12>> clean_areas(H);
             std::vector<uint8_t> has_clean(H, 0);
 
 #ifdef _OPENMP
@@ -1643,11 +1918,11 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
                 std::vector<int32_t> neigh;
                 neigh.reserve(32);
                 std::vector<double> A, b_vec, x_sol, A_sub, x_sub, y_pos;
-                A.reserve(1024); b_vec.reserve(96); x_sol.reserve(16);
-                A_sub.reserve(1024); x_sub.reserve(16); y_pos.reserve(16);
-                constexpr int MAX_K = 11;
-                double lib_norm[MAX_K + 1][8];
-                double lib_mz_u[MAX_K + 1][8];
+                A.reserve(1536); b_vec.reserve(144); x_sol.reserve(16);
+                A_sub.reserve(1536); x_sub.reserve(16); y_pos.reserve(16);
+                constexpr int MAX_K = 6;
+                double lib_norm[MAX_K + 1][12];
+                double lib_mz_u[MAX_K + 1][12];
                 int nf_u[MAX_K + 1];
                 int32_t hit_u[MAX_K + 1];
                 double rho[MAX_K + 1][MAX_K + 1];
@@ -1659,14 +1934,18 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
                     auto& h = out[static_cast<size_t>(hi)];
                     if (h.xic_area <= 0.0) continue;
                     const int64_t fo_i = frag_offsets[h.local_pi];
-                    const int nf_i = static_cast<int>(std::min<int64_t>(8, frag_offsets[h.local_pi + 1] - fo_i));
+                    const int nf_i = static_cast<int>(std::min<int64_t>(12, frag_offsets[h.local_pi + 1] - fo_i));
+                    const int nf_ci = std::min(6, nf_i);
                     const int32_t pid_i = prec_pair_id[h.local_pi];
                     const double rt_i = static_cast<double>(h.rt_apex);
+                    const double sc_i = adj_rank[static_cast<size_t>(hi)];
 
                     // Find co-eluting competitors sharing >= 1 observed fragment within ms2_tol
                     neigh.clear();
+                    uint8_t frag_claimed[12] = {};
+                    double best_comp_sc = -1e30;
                     for (int f = 0; f < nf_i; ++f) {
-                        if (h.frag_areas[f] <= 0.0) continue;
+                        if (h.frag_areas[f] <= 0.0f) continue;
                         double fm = frag_mz[fo_i + f];
                         double tol = std::max(0.0015, fm * ms2_tol_ppm * 1e-6);
                         auto it = std::lower_bound(cfrags.begin(), cfrags.end(), fm - tol,
@@ -1678,30 +1957,50 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
                                 prec_pair_id[ch.local_pi] != pid_i &&
                                 std::abs(static_cast<double>(ch.rt_apex) - rt_i) <= rt_rad_min) {
                                 neigh.push_back(ch_idx);
+                                double sc_c = adj_rank[static_cast<size_t>(ch_idx)];
+                                if (sc_c > best_comp_sc) best_comp_sc = sc_c;
+                                if (sc_c > sc_i) frag_claimed[f] = 1;
                             }
                             ++it;
                         }
                     }
 
                     // Normalize peak i's library linear profile
-                    double lsum_i = 0.0;
+                    double lsum_i = 0.0, csum_i = 0.0;
                     y_pos.clear();
                     for (int f = 0; f < nf_i; ++f) {
                         double lv = std::max(0.0, static_cast<double>(frag_int[fo_i + f]));
                         lib_norm[0][f] = lv;
                         lib_mz_u[0][f] = frag_mz[fo_i + f];
                         lsum_i += lv;
-                        if (h.frag_areas[f] > 0.0) y_pos.push_back(h.frag_areas[f]);
+                        if (f < nf_ci) csum_i += lv;
+                        if (h.frag_areas[f] > 0.0f) y_pos.push_back(static_cast<double>(h.frag_areas[f]));
                     }
                     if (lsum_i <= 0.0 || y_pos.empty()) continue;
+                    // Strictly T/D-blind fragment-level competition features (over core transitions)
+                    int n_unsh = 0, n_sh_str = 0;
+                    double f_unsh = 0.0;
+                    for (int f = 0; f < nf_ci; ++f) {
+                        if (h.frag_areas[f] <= 0.0f) continue;
+                        if (frag_claimed[f]) {
+                            ++n_sh_str;
+                        } else {
+                            ++n_unsh;
+                            if (csum_i > 0.0) f_unsh += lib_norm[0][f] / csum_i;
+                        }
+                    }
+                    h.comp_n_unshared = static_cast<double>(n_unsh);
+                    h.comp_frac_unshared = f_unsh;
+                    h.comp_n_shared_stronger = static_cast<double>(n_sh_str);
+                    h.comp_score_gap = (best_comp_sc > -1e29) ? std::clamp(sc_i - best_comp_sc, -20.0, 20.0) : 20.0;
+
                     for (int f = 0; f < nf_i; ++f) lib_norm[0][f] /= lsum_i;
                     double y_scale = dia_detail::median_inplace(y_pos);
 
                     if (neigh.empty()) {
-                        // Continuous standalone Poisson-weighted R^2 (matches limit as competitor -> 0)
                         double bb = 0.0, ab = 0.0, aa = 0.0;
                         for (int f = 0; f < nf_i; ++f) {
-                            double yv = h.frag_areas[f];
+                            double yv = static_cast<double>(h.frag_areas[f]);
                             double wr = 1.0 / std::sqrt(std::max({yv, y_scale * 0.01, 1e-6}));
                             double av = wr * lib_norm[0][f];
                             double bv = wr * yv;
@@ -1712,22 +2011,25 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
                         continue;
                     }
 
-                    // Deduplicate and sort competitors deterministically by (-rank_score, prec_idx, peak_rank)
+                    // Deduplicate and sort competitors deterministically by (-adj_rank, prec_idx, peak_rank)
                     std::sort(neigh.begin(), neigh.end());
                     neigh.erase(std::unique(neigh.begin(), neigh.end()), neigh.end());
                     const int n_found = static_cast<int>(neigh.size());
                     std::sort(neigh.begin(), neigh.end(), [&](int32_t a, int32_t b) {
+                        double sa = adj_rank[static_cast<size_t>(a)];
+                        double sb = adj_rank[static_cast<size_t>(b)];
+                        if (sa != sb) return sa > sb;
                         const auto& ha = out[static_cast<size_t>(a)];
                         const auto& hb = out[static_cast<size_t>(b)];
-                        if (ha.rank_score != hb.rank_score) return ha.rank_score > hb.rank_score;
                         if (ha.prec_idx != hb.prec_idx) return ha.prec_idx < hb.prec_idx;
                         return ha.peak_rank < hb.peak_rank;
                     });
                     const int K = std::min(n_found, MAX_K);
                     const int n_col = 1 + K;
+                    const int nf_nn_i = std::min(nf_i, 8);
                     hit_u[0] = static_cast<int32_t>(hi);
-                    nf_u[0] = nf_i;
-                    int m_rows = nf_i;
+                    nf_u[0] = nf_nn_i;
+                    int m_rows = nf_nn_i;
                     for (int k = 0; k < K; ++k) {
                         int32_t ci = neigh[static_cast<size_t>(k)];
                         hit_u[k + 1] = ci;
@@ -1791,18 +2093,20 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
                     int n_it = 0;
                     nnls_lawson_hanson(A.data(), m_rows, n_col, b_vec.data(), x_sol, conv, n_it);
                     if (!conv) continue;
-                    // Solve reduced system without column 0 (competitors only) for exact partial R^2
-                    A_sub.resize(static_cast<size_t>(m_rows * K));
-                    for (int r = 0; r < m_rows; ++r) {
-                        for (int k = 0; k < K; ++k) A_sub[static_cast<size_t>(r * K + k)] = A[static_cast<size_t>(r * n_col + k + 1)];
-                    }
+                    // When x_sol[0] == 0, reduced NNLS without col 0 has identical solution (exact shortcut!)
                     bool conv_s = false;
-                    int n_its = 0;
-                    nnls_lawson_hanson(A_sub.data(), m_rows, K, b_vec.data(), x_sub, conv_s, n_its);
+                    if (x_sol[0] > 1e-12) {
+                        A_sub.resize(static_cast<size_t>(m_rows * K));
+                        for (int r = 0; r < m_rows; ++r) {
+                            for (int k = 0; k < K; ++k) A_sub[static_cast<size_t>(r * K + k)] = A[static_cast<size_t>(r * n_col + k + 1)];
+                        }
+                        int n_its = 0;
+                        nnls_lawson_hanson(A_sub.data(), m_rows, K, b_vec.data(), x_sub, conv_s, n_its);
+                    }
 
                     double bi2 = 0.0, rss_w = 0.0, rss_wo = 0.0;
                     double ab_alone = 0.0, aa_alone = 0.0;
-                    for (int r = 0; r < nf_i; ++r) {
+                    for (int r = 0; r < nf_nn_i; ++r) {
                         double bv = b_vec[static_cast<size_t>(r)];
                         double a0 = A[static_cast<size_t>(r * n_col)];
                         bi2 += bv * bv; ab_alone += a0 * bv; aa_alone += a0 * a0;
@@ -1822,11 +2126,11 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
 
                     // Residual-subtracted clean fragment areas for peak i (un-scale x by b_norm)
                     double sum_orig = 0.0, sum_clean = 0.0, dot_c = 0.0, ln_c = 0.0;
-                    std::array<double, 8> yc = {0, 0, 0, 0, 0, 0, 0, 0};
+                    std::array<float, 12> yc = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
                     for (int f = 0; f < nf_i; ++f) {
                         double fm = lib_mz_u[0][f];
                         double tol = std::max(0.0015, fm * ms2_tol_ppm * 1e-6);
-                        double yv = h.frag_areas[f];
+                        double yv = static_cast<double>(h.frag_areas[f]);
                         double interf = 0.0;
                         for (int l = 1; l < n_col; ++l) {
                             double xl = x_sol[static_cast<size_t>(l)] * b_norm;
@@ -1836,7 +2140,7 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
                             }
                         }
                         double cv = std::max(0.0, yv - interf);
-                        yc[static_cast<size_t>(f)] = cv;
+                        yc[static_cast<size_t>(f)] = static_cast<float>(cv);
                         sum_orig += yv;
                         sum_clean += cv;
                         double wf = std::sqrt(lib_norm[0][f]);
@@ -1856,7 +2160,7 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
             }
             for (size_t i = 0; i < H; ++i) {
                 if (has_clean[i]) {
-                    for (int f = 0; f < 8; ++f) out[i].frag_areas[f] = clean_areas[i][static_cast<size_t>(f)];
+                    for (int f = 0; f < 12; ++f) out[i].frag_areas[f] = clean_areas[i][static_cast<size_t>(f)];
                 }
             }
         }
@@ -1921,7 +2225,8 @@ inline IrlsResult fit_l2_logistic_irls_indexed(
     double lam,
     const double* theta0,
     int max_iter = 20,
-    int n_threads = 0
+    int n_threads = 0,
+    double neg_weight = 1.0
 ) {
     const int64_t d = d_b + d_d;
     const int64_t p = d + 1;
@@ -1932,7 +2237,10 @@ inline IrlsResult fit_l2_logistic_irls_indexed(
     }
     if (n_fit <= 0 || d <= 0) { res.converged = true; return res; }
 
-    const double inv_n = 1.0 / static_cast<double>(n_fit);
+    const double nw = std::max(1e-6, neg_weight);
+    double tot_w = 0.0;
+    for (int64_t k = 0; k < n_fit; ++k) tot_w += (y[k] > 0.5f) ? 1.0 : nw;
+    const double inv_n = 1.0 / std::max(1e-12, tot_w);
     const double reg_w = lam * inv_n;
     constexpr int N_BLK = 64;
     const int64_t pu = static_cast<int64_t>(p);
@@ -1977,7 +2285,8 @@ inline IrlsResult fit_l2_logistic_irls_indexed(
                     z += v * th[static_cast<size_t>(jj)];
                 }
                 double sp = (z > 0.0) ? (z + std::log1p(std::exp(-z))) : std::log1p(std::exp(z));
-                acc += sp - static_cast<double>(y[k]) * z;
+                double sw = (y[k] > 0.5f) ? 1.0 : nw;
+                acc += sw * (sp - static_cast<double>(y[k]) * z);
             }
             blk_loss[static_cast<size_t>(blk)] = acc;
         }
@@ -2021,8 +2330,9 @@ inline IrlsResult fit_l2_logistic_irls_indexed(
                 double pr;
                 if (z >= 0.0) { double e = std::exp(-z); pr = 1.0 / (1.0 + e); }
                 else { double e = std::exp(z); pr = e / (1.0 + e); }
-                double diff = pr - static_cast<double>(y[k]);
-                double w = pr * (1.0 - pr);
+                double sw = (y[k] > 0.5f) ? 1.0 : nw;
+                double diff = sw * (pr - static_cast<double>(y[k]));
+                double w = sw * pr * (1.0 - pr);
                 for (int64_t i = 0; i < pu; ++i) lg[i] += diff * zv[static_cast<size_t>(i)];
                 if (w > 1e-5) {
                     for (int64_t i = 0; i < pu; ++i) {
@@ -2163,6 +2473,392 @@ inline std::vector<double> score_linear_indexed(
     return out;
 }
 
+// Deterministic 64-block OpenMP residual 1-hidden-layer SiLU MLP (initialized from Newton-IRLS theta).
+// Uses deterministic SplitMix64 permutation + fixed-block ascending reductions -> 1t == Nt bit-identical!
+// Parameter vector layout (length 2*d + 1 + H*d + 2*H? No: (d + 1) + H*d + H + H):
+//   [0..d): w_lin, [d]: b_lin, [d+1..d+1+H*d): W1 (row-major H x d), [..+H): b1, [..+H): w2.
+struct ResMlpResult {
+    std::vector<double> params;
+    double base_val_loss = 0.0;
+    double best_val_loss = 0.0;
+    int best_epoch = 0;
+};
+
+namespace dia_mlp_detail {
+inline uint64_t splitmix64(uint64_t& x) noexcept {
+    uint64_t z = (x += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+inline double rand_u01(uint64_t& s) noexcept {
+    return (static_cast<double>(splitmix64(s) >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+}
+inline double rand_norm(uint64_t& s) noexcept {
+    constexpr double TWO_PI = 6.28318530717958647692;
+    double u1 = std::max(1e-15, rand_u01(s));
+    double u2 = rand_u01(s);
+    return std::sqrt(-2.0 * std::log(u1)) * std::cos(TWO_PI * u2);
+}
+inline double fast_sig(double x) noexcept {
+    if (x >= 0.0) { double e = std::exp(-std::min(x, 30.0)); return 1.0 / (1.0 + e); }
+    double e = std::exp(std::max(x, -30.0));
+    return e / (1.0 + e);
+}
+inline double softplus_safe(double z) noexcept {
+    return (z > 0.0) ? (z + std::log1p(std::exp(-std::min(z, 35.0)))) : std::log1p(std::exp(std::max(z, -35.0)));
+}
+} // namespace dia_mlp_detail
+
+inline ResMlpResult fit_resmlp_indexed(
+    const float* X_base, int64_t d_b,
+    const float* X_dyn, int64_t d_d,
+    const int32_t* tr_idx, int64_t n_tr,
+    const float* y_tr,
+    const int32_t* va_idx, int64_t n_va,
+    const float* y_va,
+    const double* mu,
+    const double* inv_sd,
+    const double* theta_lin,
+    int hidden,
+    double neg_weight,
+    double lr,
+    double weight_decay,
+    int max_epochs,
+    int patience,
+    uint64_t seed,
+    int n_threads = 0
+) {
+    const int64_t d = d_b + d_d;
+    const int64_t H = std::clamp(hidden, 4, 128);
+    const size_t full_psz = static_cast<size_t>((d + 1) + H * d + 2 * H);
+    ResMlpResult out;
+    out.params.assign(full_psz, 0.0);
+    for (int64_t j = 0; j < d; ++j) out.params[static_cast<size_t>(j)] = (inv_sd[j] != 0.0) ? theta_lin[j] : 0.0;
+    out.params[static_cast<size_t>(d)] = theta_lin[d];
+
+    std::vector<int32_t> act;
+    act.reserve(static_cast<size_t>(d));
+    for (int64_t j = 0; j < d; ++j) if (inv_sd[j] != 0.0) act.push_back(static_cast<int32_t>(j));
+    const int64_t da = static_cast<int64_t>(act.size());
+    if (n_tr < 32 || n_va < 16 || da == 0) return out;
+
+    const double nw = std::max(1e-6, neg_weight);
+#ifdef _OPENMP
+    const int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
+#else
+    (void)n_threads;
+#endif
+
+    // Deterministic permutation of training rows for balanced mini-batches
+    uint64_t rng = seed ^ 0xA5A5A5A55A5A5A5AULL;
+    std::vector<int64_t> perm(static_cast<size_t>(n_tr));
+    for (int64_t i = 0; i < n_tr; ++i) perm[static_cast<size_t>(i)] = i;
+    for (int64_t i = n_tr - 1; i > 0; --i) {
+        int64_t j = static_cast<int64_t>(dia_mlp_detail::splitmix64(rng) % static_cast<uint64_t>(i + 1));
+        std::swap(perm[static_cast<size_t>(i)], perm[static_cast<size_t>(j)]);
+    }
+
+    // Pre-pack contiguous standardized float32 matrices Z_tr (n_tr x da) and Z_va (n_va x da)
+    std::vector<float> Z_tr(static_cast<size_t>(n_tr * da));
+    std::vector<float> Y_tr(static_cast<size_t>(n_tr));
+    auto pack_rows = [&](const int32_t* ridx, const float* yin, const int64_t* order, int64_t n, float* Zout, float* Yout) {
+#ifdef _OPENMP
+        #pragma omp parallel for num_threads(nt) schedule(static)
+#endif
+        for (int64_t k = 0; k < n; ++k) {
+            int64_t src = (order != nullptr) ? order[k] : k;
+            int64_t r = ridx[src];
+            const float* xb = X_base + r * d_b;
+            const float* xd = (d_d > 0 && X_dyn != nullptr) ? (X_dyn + r * d_d) : nullptr;
+            float* dst = Zout + k * da;
+            for (int64_t a = 0; a < da; ++a) {
+                int64_t j = act[static_cast<size_t>(a)];
+                double raw = (j < d_b) ? static_cast<double>(xb[j]) : static_cast<double>(xd[j - d_b]);
+                double v = std::clamp((raw - mu[j]) * inv_sd[j], -10.0, 10.0);
+                dst[a] = static_cast<float>(v);
+            }
+            Yout[k] = yin[src];
+        }
+    };
+    pack_rows(tr_idx, y_tr, perm.data(), n_tr, Z_tr.data(), Y_tr.data());
+    std::vector<float> Z_va(static_cast<size_t>(n_va * da));
+    std::vector<float> Y_va(static_cast<size_t>(n_va));
+    pack_rows(va_idx, y_va, nullptr, n_va, Z_va.data(), Y_va.data());
+
+    // Compact parameter vector over active columns: [w_lin(da), b_lin(1), W1(H*da), b1(H), w2(H)]
+    const size_t off_b = static_cast<size_t>(da);
+    const size_t off_w1 = off_b + 1;
+    const size_t off_b1 = off_w1 + static_cast<size_t>(H * da);
+    const size_t off_w2 = off_b1 + static_cast<size_t>(H);
+    const size_t P = off_w2 + static_cast<size_t>(H);
+
+    std::vector<double> w(P, 0.0), best_w(P, 0.0), m1(P, 0.0), m2(P, 0.0), grad(P, 0.0);
+    for (int64_t a = 0; a < da; ++a) w[static_cast<size_t>(a)] = theta_lin[act[static_cast<size_t>(a)]];
+    w[off_b] = theta_lin[d];
+    best_w = w; // Pure IRLS baseline (w2 == 0)
+
+    const double s_w1 = 1.0 / std::sqrt(static_cast<double>(da));
+    const double s_w2 = 0.01 / std::sqrt(static_cast<double>(H));
+    for (int64_t j = 0; j < H; ++j) {
+        for (int64_t a = 0; a < da; ++a) w[off_w1 + static_cast<size_t>(j * da + a)] = dia_mlp_detail::rand_norm(rng) * s_w1;
+        w[off_b1 + static_cast<size_t>(j)] = 0.0;
+        w[off_w2 + static_cast<size_t>(j)] = dia_mlp_detail::rand_norm(rng) * s_w2;
+    }
+
+    constexpr int N_BLK = 64;
+    std::vector<double> blk_g(static_cast<size_t>(N_BLK) * P, 0.0);
+    std::vector<double> blk_vp(N_BLK, 0.0), blk_vn(N_BLK, 0.0), blk_cp(N_BLK, 0.0), blk_cn(N_BLK, 0.0);
+
+    auto eval_val_bal_ll = [&](const std::vector<double>& wp) -> double {
+        const double* wl = wp.data();
+        const double bl = wp[off_b];
+        const double* W1 = wp.data() + off_w1;
+        const double* b1 = wp.data() + off_b1;
+        const double* w2 = wp.data() + off_w2;
+#ifdef _OPENMP
+        #pragma omp parallel for num_threads(nt) schedule(static)
+#endif
+        for (int blk = 0; blk < N_BLK; ++blk) {
+            int64_t s0 = (n_va * blk) / N_BLK;
+            int64_t s1 = (n_va * (blk + 1)) / N_BLK;
+            double lp = 0.0, ln = 0.0, cp = 0.0, cn = 0.0;
+            for (int64_t k = s0; k < s1; ++k) {
+                const float* z = Z_va.data() + k * da;
+                double logit = bl;
+                for (int64_t a = 0; a < da; ++a) logit += wl[a] * static_cast<double>(z[a]);
+                for (int64_t j = 0; j < H; ++j) {
+                    const double* wr = W1 + j * da;
+                    double u = b1[j];
+                    for (int64_t a = 0; a < da; ++a) u += wr[a] * static_cast<double>(z[a]);
+                    double sg = dia_mlp_detail::fast_sig(u);
+                    logit += w2[j] * (u * sg);
+                }
+                if (Y_va[k] > 0.5f) { lp += dia_mlp_detail::softplus_safe(-logit); cp += 1.0; }
+                else { ln += dia_mlp_detail::softplus_safe(logit); cn += 1.0; }
+            }
+            blk_vp[static_cast<size_t>(blk)] = lp;
+            blk_vn[static_cast<size_t>(blk)] = ln;
+            blk_cp[static_cast<size_t>(blk)] = cp;
+            blk_cn[static_cast<size_t>(blk)] = cn;
+        }
+        double lp = 0.0, ln = 0.0, cp = 0.0, cn = 0.0;
+        for (int blk = 0; blk < N_BLK; ++blk) {
+            lp += blk_vp[static_cast<size_t>(blk)];
+            ln += blk_vn[static_cast<size_t>(blk)];
+            cp += blk_cp[static_cast<size_t>(blk)];
+            cn += blk_cn[static_cast<size_t>(blk)];
+        }
+        if (cp <= 0.0 || cn <= 0.0) return 1e9;
+        return (lp + nw * ln) / (cp + nw * cn);
+    };
+
+    out.base_val_loss = eval_val_bal_ll(best_w);
+    out.best_val_loss = out.base_val_loss;
+    out.best_epoch = 0;
+
+    const int n_mb = (n_tr >= 65536) ? 8 : ((n_tr >= 16384) ? 4 : 2);
+    const int tot_steps = std::max(1, max_epochs * n_mb);
+    int step_t = 0;
+    int bad_checks = 0;
+    constexpr double B1 = 0.9, B2 = 0.999, EPS = 1e-8;
+    constexpr double PI = 3.14159265358979323846;
+
+    for (int ep = 1; ep <= max_epochs; ++ep) {
+        for (int mb = 0; mb < n_mb; ++mb) {
+            ++step_t;
+            const int64_t b_lo = (n_tr * mb) / n_mb;
+            const int64_t b_hi = (n_tr * (mb + 1)) / n_mb;
+            const int64_t b_n = b_hi - b_lo;
+            if (b_n <= 0) continue;
+
+            const double* wl = w.data();
+            const double bl = w[off_b];
+            const double* W1 = w.data() + off_w1;
+            const double* b1 = w.data() + off_b1;
+            const double* w2 = w.data() + off_w2;
+            std::vector<double> blk_wt(N_BLK, 0.0);
+
+#ifdef _OPENMP
+            #pragma omp parallel num_threads(nt)
+#endif
+            {
+                std::vector<double> h_act(static_cast<size_t>(H)), h_der(static_cast<size_t>(H));
+#ifdef _OPENMP
+                #pragma omp for schedule(static)
+#endif
+                for (int blk = 0; blk < N_BLK; ++blk) {
+                    int64_t s0 = b_lo + (b_n * blk) / N_BLK;
+                    int64_t s1 = b_lo + (b_n * (blk + 1)) / N_BLK;
+                    double* lg = blk_g.data() + static_cast<size_t>(blk) * P;
+                    std::fill(lg, lg + P, 0.0);
+                    double* lg_wl = lg;
+                    double* lg_w1 = lg + off_w1;
+                    double* lg_b1 = lg + off_b1;
+                    double* lg_w2 = lg + off_w2;
+                    double wsum = 0.0;
+                    for (int64_t k = s0; k < s1; ++k) {
+                        const float* z = Z_tr.data() + k * da;
+                        double logit = bl;
+                        for (int64_t a = 0; a < da; ++a) logit += wl[a] * static_cast<double>(z[a]);
+                        for (int64_t j = 0; j < H; ++j) {
+                            const double* wr = W1 + j * da;
+                            double u = b1[j];
+                            for (int64_t a = 0; a < da; ++a) u += wr[a] * static_cast<double>(z[a]);
+                            double sg = dia_mlp_detail::fast_sig(u);
+                            double hv = u * sg;
+                            h_act[static_cast<size_t>(j)] = hv;
+                            h_der[static_cast<size_t>(j)] = sg * (1.0 + u * (1.0 - sg));
+                            logit += w2[j] * hv;
+                        }
+                        double pr = dia_mlp_detail::fast_sig(logit);
+                        double yv = (Y_tr[k] > 0.5f) ? 1.0 : 0.0;
+                        double sw = (yv > 0.5) ? 1.0 : nw;
+                        wsum += sw;
+                        double dlog = sw * (pr - yv);
+                        lg[off_b] += dlog;
+                        for (int64_t a = 0; a < da; ++a) lg_wl[a] += dlog * static_cast<double>(z[a]);
+                        for (int64_t j = 0; j < H; ++j) {
+                            lg_w2[j] += dlog * h_act[static_cast<size_t>(j)];
+                            double du = dlog * w2[j] * h_der[static_cast<size_t>(j)];
+                            lg_b1[j] += du;
+                            double* gwr = lg_w1 + j * da;
+                            for (int64_t a = 0; a < da; ++a) gwr[a] += du * static_cast<double>(z[a]);
+                        }
+                    }
+                    blk_wt[static_cast<size_t>(blk)] = wsum;
+                }
+            }
+            std::fill(grad.begin(), grad.end(), 0.0);
+            double tot_w = 0.0;
+            for (int blk = 0; blk < N_BLK; ++blk) {
+                tot_w += blk_wt[static_cast<size_t>(blk)];
+                const double* lg = blk_g.data() + static_cast<size_t>(blk) * P;
+                for (size_t q = 0; q < P; ++q) grad[q] += lg[q];
+            }
+            if (tot_w <= 0.0) continue;
+            const double inv_tw = 1.0 / tot_w;
+            const double prog = static_cast<double>(step_t - 1) / static_cast<double>(tot_steps);
+            const double lr_t = lr * (0.1 + 0.9 * 0.5 * (1.0 + std::cos(PI * prog)));
+            const double bc1 = 1.0 - std::pow(B1, static_cast<double>(step_t));
+            const double bc2 = 1.0 - std::pow(B2, static_cast<double>(step_t));
+            const double step_lr = lr_t / bc1;
+            const double inv_sqrt_bc2 = 1.0 / std::sqrt(bc2);
+            for (size_t q = 0; q < P; ++q) {
+                double gq = grad[q] * inv_tw;
+                double lr_scale = (q <= off_b) ? 0.1 : 1.0;
+                double wd_q = 0.0;
+                if (q < off_b) wd_q = 0.05 * weight_decay;
+                else if (q >= off_w1 && q < off_b1) wd_q = weight_decay;
+                else if (q >= off_w2) wd_q = weight_decay;
+                m1[q] = B1 * m1[q] + (1.0 - B1) * gq;
+                m2[q] = B2 * m2[q] + (1.0 - B2) * gq * gq;
+                w[q] -= (lr_t * lr_scale) * wd_q * w[q] + (step_lr * lr_scale) * m1[q] / (std::sqrt(m2[q]) * inv_sqrt_bc2 + EPS);
+            }
+        }
+        if (ep % 2 == 0 || ep == max_epochs) {
+            double vl = eval_val_bal_ll(w);
+            if (vl < out.best_val_loss * (1.0 - 1e-5)) {
+                out.best_val_loss = vl;
+                out.best_epoch = ep;
+                best_w = w;
+                bad_checks = 0;
+            } else {
+                if (++bad_checks >= patience) break;
+            }
+        }
+    }
+
+    // Unpack best_w back into full d-dimensional parameter vector
+    std::fill(out.params.begin(), out.params.end(), 0.0);
+    for (int64_t a = 0; a < da; ++a) out.params[static_cast<size_t>(act[static_cast<size_t>(a)])] = best_w[static_cast<size_t>(a)];
+    out.params[static_cast<size_t>(d)] = best_w[off_b];
+    const size_t f_w1 = static_cast<size_t>(d + 1);
+    const size_t f_b1 = f_w1 + static_cast<size_t>(H * d);
+    const size_t f_w2 = f_b1 + static_cast<size_t>(H);
+    for (int64_t j = 0; j < H; ++j) {
+        for (int64_t a = 0; a < da; ++a) {
+            out.params[f_w1 + static_cast<size_t>(j * d + act[static_cast<size_t>(a)])] = best_w[off_w1 + static_cast<size_t>(j * da + a)];
+        }
+        out.params[f_b1 + static_cast<size_t>(j)] = best_w[off_b1 + static_cast<size_t>(j)];
+        out.params[f_w2 + static_cast<size_t>(j)] = best_w[off_w2 + static_cast<size_t>(j)];
+    }
+    return out;
+}
+
+inline std::vector<double> score_resmlp_indexed(
+    const float* X_base, int64_t d_b,
+    const float* X_dyn, int64_t d_d,
+    const int32_t* idx, int64_t n_eval,
+    const double* mu,
+    const double* inv_sd,
+    const double* params,
+    int hidden,
+    int n_threads = 0
+) {
+    const int64_t d = d_b + d_d;
+    const int64_t H = std::clamp(hidden, 4, 128);
+    std::vector<double> out(static_cast<size_t>(n_eval), 0.0);
+    if (n_eval <= 0) return out;
+    std::vector<int32_t> act;
+    act.reserve(static_cast<size_t>(d));
+    for (int64_t j = 0; j < d; ++j) if (inv_sd[j] != 0.0) act.push_back(static_cast<int32_t>(j));
+    const int64_t da = static_cast<int64_t>(act.size());
+    std::vector<double> wl(static_cast<size_t>(da)), W1(static_cast<size_t>(H * da));
+    std::vector<double> amu(static_cast<size_t>(da)), aisd(static_cast<size_t>(da));
+    const double bl = params[static_cast<size_t>(d)];
+    const size_t f_w1 = static_cast<size_t>(d + 1);
+    const size_t f_b1 = f_w1 + static_cast<size_t>(H * d);
+    const size_t f_w2 = f_b1 + static_cast<size_t>(H);
+    for (int64_t a = 0; a < da; ++a) {
+        int64_t j = act[static_cast<size_t>(a)];
+        wl[static_cast<size_t>(a)] = params[static_cast<size_t>(j)];
+        amu[static_cast<size_t>(a)] = mu[j];
+        aisd[static_cast<size_t>(a)] = inv_sd[j];
+    }
+    for (int64_t j = 0; j < H; ++j) {
+        for (int64_t a = 0; a < da; ++a) {
+            W1[static_cast<size_t>(j * da + a)] = params[f_w1 + static_cast<size_t>(j * d + act[static_cast<size_t>(a)])];
+        }
+    }
+    const double* b1 = params + f_b1;
+    const double* w2 = params + f_w2;
+
+#ifdef _OPENMP
+    const int nt = (n_threads > 0) ? n_threads : omp_get_max_threads();
+    #pragma omp parallel num_threads(nt)
+#else
+    (void)n_threads;
+#endif
+    {
+        std::vector<double> zv(static_cast<size_t>(da));
+#ifdef _OPENMP
+        #pragma omp for schedule(static)
+#endif
+        for (int64_t k = 0; k < n_eval; ++k) {
+            int64_t r = idx[k];
+            const float* xb = X_base + r * d_b;
+            const float* xd = (d_d > 0 && X_dyn != nullptr) ? (X_dyn + r * d_d) : nullptr;
+            double logit = bl;
+            for (int64_t a = 0; a < da; ++a) {
+                int64_t j = act[static_cast<size_t>(a)];
+                double raw = (j < d_b) ? static_cast<double>(xb[j]) : static_cast<double>(xd[j - d_b]);
+                double v = std::clamp((raw - amu[static_cast<size_t>(a)]) * aisd[static_cast<size_t>(a)], -10.0, 10.0);
+                zv[static_cast<size_t>(a)] = v;
+                logit += wl[static_cast<size_t>(a)] * v;
+            }
+            for (int64_t j = 0; j < H; ++j) {
+                const double* wr = W1.data() + j * da;
+                double u = b1[j];
+                for (int64_t a = 0; a < da; ++a) u += wr[a] * zv[static_cast<size_t>(a)];
+                logit += w2[j] * (u * dia_mlp_detail::fast_sig(u));
+            }
+            out[static_cast<size_t>(k)] = logit;
+        }
+    }
+    return out;
+}
+
 // Strictly interior-permutation-invariant RT features per target precursor:
 // [20 AA counts, length, log(length), cterm_is_R, charge, irt, irt^2] (26 columns).
 inline std::vector<double> compute_pair_rt_features(
@@ -2200,6 +2896,142 @@ inline std::vector<double> compute_pair_rt_features(
         row[25] = iv * iv;
     }
     return out;
+}
+
+// Strictly T/D-blind greedy fragment-level peak competition per (run, isolation strip).
+// Each (run, strip) bucket is completely independent, so parallelizing across buckets is
+// 100% deterministic (1t == Nt bit-identical). Paired target & decoys share pair_id and
+// never claim each other's fragments.
+inline std::vector<double> compete_dia_fragments_cpp(
+    const double* scores,
+    const int32_t* prec_idx,
+    const int32_t* pair_id,
+    const int32_t* decoy_rank,
+    const int32_t* run_idx,
+    const int32_t* strip_idx,
+    const float* rt_apex,
+    const double* frag_areas,
+    int64_t n,
+    int n_fa_cols,
+    const int64_t* foff_lib,
+    const double* fmz_lib,
+    const double* run_ms2_tol_ppm,
+    const double* run_rt_tol_min,
+    int n_runs,
+    double sc_cut,
+    double floor_sc,
+    double max_sc,
+    int min_unclaimed,
+    int n_threads
+) {
+    std::vector<double> sc_out(scores, scores + n);
+    if (n < 2 || n_runs <= 0) return sc_out;
+    const double span_sc = std::max(1.0, max_sc - floor_sc);
+
+    // Compute per-run max strip index to form compact flat bucket IDs
+    std::vector<int32_t> max_strip(static_cast<size_t>(n_runs), -1);
+    std::vector<int64_t> active;
+    active.reserve(static_cast<size_t>(n / 8 + 64));
+    for (int64_t i = 0; i < n; ++i) {
+        if (scores[i] >= sc_cut) {
+            int ri = run_idx[i];
+            int si = strip_idx[i];
+            if (ri >= 0 && ri < n_runs && si >= 0) {
+                active.push_back(i);
+                if (si > max_strip[static_cast<size_t>(ri)]) max_strip[static_cast<size_t>(ri)] = si;
+            }
+        }
+    }
+    if (active.size() < 2) return sc_out;
+
+    std::vector<int32_t> run_off(static_cast<size_t>(n_runs + 1), 0);
+    for (int r = 0; r < n_runs; ++r) {
+        run_off[static_cast<size_t>(r + 1)] = run_off[static_cast<size_t>(r)] + (max_strip[static_cast<size_t>(r)] + 1);
+    }
+    const int n_buckets = run_off[static_cast<size_t>(n_runs)];
+    if (n_buckets <= 0) return sc_out;
+
+    std::vector<int64_t> counts(static_cast<size_t>(n_buckets), 0);
+    for (int64_t idx : active) {
+        int b = run_off[static_cast<size_t>(run_idx[idx])] + strip_idx[idx];
+        counts[static_cast<size_t>(b)]++;
+    }
+    std::vector<int64_t> b_off(static_cast<size_t>(n_buckets + 1), 0);
+    for (int b = 0; b < n_buckets; ++b) {
+        b_off[static_cast<size_t>(b + 1)] = b_off[static_cast<size_t>(b)] + counts[static_cast<size_t>(b)];
+    }
+    std::vector<int64_t> b_items(active.size());
+    std::vector<int64_t> cur = b_off;
+    for (int64_t idx : active) {
+        int b = run_off[static_cast<size_t>(run_idx[idx])] + strip_idx[idx];
+        b_items[static_cast<size_t>(cur[static_cast<size_t>(b)]++)] = idx;
+    }
+
+    struct Claim { double rt; double mz; int32_t pid; };
+    const int nt = n_threads > 0 ? n_threads : 1;
+    (void)nt;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic, 4) num_threads(nt)
+#endif
+    for (int b = 0; b < n_buckets; ++b) {
+        const int64_t lo = b_off[static_cast<size_t>(b)];
+        const int64_t hi = b_off[static_cast<size_t>(b + 1)];
+        if (hi - lo < 2) continue;
+        std::sort(b_items.begin() + lo, b_items.begin() + hi, [&](int64_t a, int64_t c) {
+            if (scores[a] != scores[c]) return scores[a] > scores[c];
+            if (pair_id[a] != pair_id[c]) return pair_id[a] < pair_id[c];
+            return decoy_rank[a] < decoy_rank[c];
+        });
+        const int ri = run_idx[b_items[static_cast<size_t>(lo)]];
+        const double tol_ppm = run_ms2_tol_ppm[ri];
+        const double rt_tol = run_rt_tol_min[ri];
+        std::unordered_map<int, std::vector<Claim>> claimed;
+        claimed.reserve(static_cast<size_t>(std::min<int64_t>((hi - lo) * 2, 65536)));
+        double obs_mzs[32];
+        for (int64_t pos = lo; pos < hi; ++pos) {
+            const int64_t idx = b_items[static_cast<size_t>(pos)];
+            const int32_t pi = prec_idx[idx];
+            const int64_t fo = foff_lib[pi];
+            const int nf = static_cast<int>(std::min<int64_t>(std::min(n_fa_cols, 32), foff_lib[pi + 1] - fo));
+            if (nf <= 0) continue;
+            const double rt_i = static_cast<double>(rt_apex[idx]);
+            const int32_t pid_i = pair_id[idx];
+            const double* fa_row = frag_areas + idx * n_fa_cols;
+            int n_obs = 0;
+            int n_un = 0;
+            for (int k = 0; k < nf; ++k) {
+                if (fa_row[k] <= 0.0) continue;
+                const double fm = fmz_lib[fo + k];
+                const double tol = std::max(0.0015, fm * tol_ppm * 1e-6);
+                obs_mzs[n_obs++] = fm;
+                bool is_cl = false;
+                if (!claimed.empty()) {
+                    const int mb = static_cast<int>(std::llround(fm * 100.0));
+                    for (int bb = mb - 1; bb <= mb + 1 && !is_cl; ++bb) {
+                        auto it = claimed.find(bb);
+                        if (it == claimed.end()) continue;
+                        for (const Claim& cl : it->second) {
+                            if (cl.pid != pid_i && std::abs(cl.rt - rt_i) <= rt_tol && std::abs(cl.mz - fm) <= tol) {
+                                is_cl = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!is_cl) ++n_un;
+            }
+            if (n_obs > 0 && n_un < min_unclaimed) {
+                sc_out[static_cast<size_t>(idx)] = floor_sc - 1.0 + 1e-3 * (scores[idx] - max_sc) / span_sc;
+            } else if (n_obs > 0) {
+                for (int k = 0; k < n_obs; ++k) {
+                    const double fm = obs_mzs[k];
+                    const int mb = static_cast<int>(std::llround(fm * 100.0));
+                    claimed[mb].push_back(Claim{rt_i, fm, pid_i});
+                }
+            }
+        }
+    }
+    return sc_out;
 }
 
 } // namespace cupella

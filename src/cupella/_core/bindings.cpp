@@ -183,7 +183,7 @@ static py::dict dia_hits_to_dict(const std::vector<DiaPeakHit>& hits) {
     auto xby_coel_p = mkd(), xby_gauss_corr = mkd(), xby_ppm_rms = mkd(), xby_int_frac = mkd();
     auto lib_int_frac = mkd(), lib_log_ratio_mad = mkd(), frag_rt_disp = mkd(), ms1_ms2_rt_diff = mkd(), ms1_ms2_area_ratio = mkd();
     auto nnls_frac = mkd(), nnls_cos = mkd(), nnls_interf_frac = mkd(), nnls_r2_gain = mkd(), nnls_n_comp = mkd();
-    py::array_t<double> frag_areas({sn, py::ssize_t(8)});
+    py::array_t<double> frag_areas({sn, py::ssize_t(12)});
 
     int32_t* p_pi = prec_idx.mutable_data(); int32_t* p_pr = peak_rank.mutable_data(); int32_t* p_as = apex_scan_idx.mutable_data();
     float* p_rt = rt_apex.mutable_data(); float* p_fw = fwhm_scans.mutable_data();
@@ -235,7 +235,7 @@ static py::dict dia_hits_to_dict(const std::vector<DiaPeakHit>& hits) {
         C(lib_int_frac); C(lib_log_ratio_mad); C(frag_rt_disp); C(ms1_ms2_rt_diff); C(ms1_ms2_area_ratio);
         C(nnls_frac); C(nnls_cos); C(nnls_interf_frac); C(nnls_r2_gain); C(nnls_n_comp);
 #undef C
-        std::memcpy(p_fa + i * 8, h.frag_areas, 8 * sizeof(double));
+        for (int fi = 0; fi < 12; ++fi) p_fa[i * 12 + fi] = static_cast<double>(h.frag_areas[fi]);
     }
     py::dict d;
     d["prec_idx"] = prec_idx; d["peak_rank"] = peak_rank; d["apex_scan_idx"] = apex_scan_idx;
@@ -261,6 +261,117 @@ static py::dict dia_hits_to_dict(const std::vector<DiaPeakHit>& hits) {
     S(nnls_frac); S(nnls_cos); S(nnls_interf_frac); S(nnls_r2_gain); S(nnls_n_comp);
 #undef S
     d["frag_areas"] = frag_areas;
+    return d;
+}
+
+static const char* kDiaPackedFeatNames[] = {
+    "lib_cos", "lib_nsa", "lib_cos_demux", "lib_cos_lin_demux",
+    "lib_cos_log_demux", "lib_pearson_demux", "lib_cos_no_top1",
+    "lib_cos_clipped", "lib_spearman", "lib_cos_coel",
+    "n_frag_matched", "n_frag_demux", "n_frag_apex_both", "frac_frag_demux",
+    "matched_lib_frac_raw", "matched_lib_frac_demux", "n_top3_demux", "top_frag_rank_match",
+    "stag_area_ratio", "stag_med_ratio", "stag_spec_cos",
+    "stag_log_ratio_mad", "stag_trace_corr", "stag_demux_frac",
+    "coelute_med", "coelute_mean", "coel_p_wmean", "coel_p_med",
+    "coel_p_top3", "coel_p_raw_wmean", "coel_gauss_corr", "coel_peak_sym",
+    "apex_snr", "frag_bg_snr", "delta_apex_sm",
+    "poisson_ll", "idf_ll_raw", "idf_ll_demux", "idf_ll_w",
+    "frag_rms_err", "frag_w_abs_ppm", "frag_abs_med_ppm", "frag_norm_mad_ppm", "frag_ppm_trace_std",
+    "ms1_iso_cos", "ms1_ms2_coelute", "ms1_iso_coelute", "ms1_m1_frac",
+    "abs_ms1_z", "ms1_bg_snr", "log_xic_area", "log_ms1_area",
+    "xby_n_hit", "xby_frac", "xby_n_both", "xby_idf_ll", "xby_hyperscore", "xby_series_cont",
+    "xby_coel_p", "xby_gauss_corr", "xby_ppm_rms", "xby_int_frac",
+    "lib_int_frac", "lib_log_ratio_mad", "frag_rt_disp", "ms1_ms2_rt_diff", "ms1_ms2_area_ratio",
+    "nnls_frac", "nnls_cos", "nnls_interf_frac", "nnls_r2_gain", "nnls_n_comp",
+    "all_lib_cos_demux", "all_lib_cos_lin_demux", "all_lib_cos_log_demux",
+    "all_n_matched", "all_n_demux", "all_matched_lib_frac_demux",
+    "all_idf_dem", "all_idf_w", "all_coel_p_wmean", "all_frag_bg_snr", "all_w_abs_ppm",
+    "sec_n_demux", "sec_n_both", "sec_idf_dem", "sec_idf_w", "sec_coel_p", "sec_w_abs_ppm",
+    "ms1_ppm_trace_std", "ms1_iso_m1_err", "ms1_m0_frac_scans", "ms1_m1_frac_scans", "coel_apex_spec_cos",
+    "comp_n_unshared", "comp_frac_unshared", "comp_n_shared_stronger", "comp_score_gap",
+    "frag_mass_ll", "all_frag_mass_ll", "frag_tight_frac"
+};
+static constexpr py::ssize_t kDiaPackedNFeat = 101;
+
+static py::dict dia_hits_to_packed_dict(const std::vector<DiaPeakHit>& hits, double ms2_tol_ppm, double ms1_sig_ppm) {
+    const size_t n = hits.size();
+    const py::ssize_t sn = static_cast<py::ssize_t>(n);
+    py::array_t<int32_t> prec_idx(sn), peak_rank(sn), apex_scan_idx(sn);
+    py::array_t<float> rt_apex(sn), fwhm_scans(sn);
+    py::array_t<uint8_t> is_staggered(sn);
+    py::array_t<double> rank_score(sn);
+    py::array_t<float> frag_med_ppm(sn), frag_mad_ppm(sn), ms1_ppm(sn), ms1_area(sn), xic_area(sn);
+    py::array_t<float> frag_areas({sn, py::ssize_t(12)});
+    py::array_t<float> X_base({sn, kDiaPackedNFeat});
+
+    int32_t* p_pi = prec_idx.mutable_data();
+    int32_t* p_pr = peak_rank.mutable_data();
+    int32_t* p_as = apex_scan_idx.mutable_data();
+    float* p_rt = rt_apex.mutable_data();
+    float* p_fw = fwhm_scans.mutable_data();
+    uint8_t* p_is = is_staggered.mutable_data();
+    double* p_rs = rank_score.mutable_data();
+    float* p_fmp = frag_med_ppm.mutable_data();
+    float* p_fma = frag_mad_ppm.mutable_data();
+    float* p_mp = ms1_ppm.mutable_data();
+    float* p_ma = ms1_area.mutable_data();
+    float* p_xa = xic_area.mutable_data();
+    float* p_fa = frag_areas.mutable_data();
+    float* p_X = X_base.mutable_data();
+    const double inv_ms2 = 1.0 / std::max(1.0, ms2_tol_ppm);
+    const double inv_ms1 = 1.0 / std::max(1.0, ms1_sig_ppm);
+    auto sf = [](double v) noexcept -> float {
+        return std::isfinite(v) ? static_cast<float>(v) : 0.0f;
+    };
+
+    for (size_t i = 0; i < n; ++i) {
+        const auto& h = hits[i];
+        p_pi[i] = h.prec_idx; p_pr[i] = h.peak_rank; p_as[i] = h.apex_scan_idx;
+        p_rt[i] = h.rt_apex; p_fw[i] = h.fwhm_scans; p_is[i] = h.is_staggered;
+        p_rs[i] = std::isfinite(h.rank_score) ? h.rank_score : 0.0;
+        p_fmp[i] = sf(h.frag_med_ppm); p_fma[i] = sf(h.frag_mad_ppm);
+        p_mp[i] = sf(h.ms1_ppm); p_ma[i] = sf(h.ms1_area); p_xa[i] = sf(h.xic_area);
+        std::memcpy(p_fa + i * 12, h.frag_areas, 12 * sizeof(float));
+        float* row = p_X + i * static_cast<size_t>(kDiaPackedNFeat);
+        int c = 0;
+        row[c++] = sf(h.lib_cos); row[c++] = sf(h.lib_nsa); row[c++] = sf(h.lib_cos_demux); row[c++] = sf(h.lib_cos_lin_demux);
+        row[c++] = sf(h.lib_cos_log_demux); row[c++] = sf(h.lib_pearson_demux); row[c++] = sf(h.lib_cos_no_top1);
+        row[c++] = sf(h.lib_cos_clipped); row[c++] = sf(h.lib_spearman); row[c++] = sf(h.lib_cos_coel);
+        row[c++] = sf(h.n_frag_matched); row[c++] = sf(h.n_frag_demux); row[c++] = sf(h.n_frag_apex_both); row[c++] = sf(h.frac_frag_demux);
+        row[c++] = sf(h.matched_lib_frac_raw); row[c++] = sf(h.matched_lib_frac_demux); row[c++] = sf(h.n_top3_demux); row[c++] = sf(h.top_frag_rank_match);
+        row[c++] = sf(h.stag_area_ratio); row[c++] = sf(h.stag_med_ratio); row[c++] = sf(h.stag_spec_cos);
+        row[c++] = sf(h.stag_log_ratio_mad); row[c++] = sf(h.stag_trace_corr); row[c++] = sf(h.stag_demux_frac);
+        row[c++] = sf(h.coelute_med); row[c++] = sf(h.coelute_mean); row[c++] = sf(h.coel_p_wmean); row[c++] = sf(h.coel_p_med);
+        row[c++] = sf(h.coel_p_top3); row[c++] = sf(h.coel_p_raw_wmean); row[c++] = sf(h.coel_gauss_corr); row[c++] = sf(h.coel_peak_sym);
+        row[c++] = sf(h.apex_snr); row[c++] = sf(h.frag_bg_snr); row[c++] = sf(h.delta_apex_sm);
+        row[c++] = sf(h.poisson_ll); row[c++] = sf(h.idf_ll_raw); row[c++] = sf(h.idf_ll_demux); row[c++] = sf(h.idf_ll_w);
+        row[c++] = sf(h.frag_rms_err); row[c++] = sf(h.frag_w_abs_ppm);
+        row[c++] = sf(std::abs(h.frag_med_ppm) * inv_ms2); row[c++] = sf(h.frag_mad_ppm * inv_ms2); row[c++] = sf(h.frag_ppm_trace_std);
+        row[c++] = sf(h.ms1_iso_cos); row[c++] = sf(h.ms1_ms2_coelute); row[c++] = sf(h.ms1_iso_coelute); row[c++] = sf(h.ms1_m1_frac);
+        row[c++] = sf((h.ms1_area > 0.0) ? (std::abs(h.ms1_ppm) * inv_ms1) : 3.0);
+        row[c++] = sf(h.ms1_bg_snr); row[c++] = sf(std::log1p(std::max(0.0, h.xic_area))); row[c++] = sf(std::log1p(std::max(0.0, h.ms1_area)));
+        row[c++] = sf(h.xby_n_hit); row[c++] = sf(h.xby_frac); row[c++] = sf(h.xby_n_both); row[c++] = sf(h.xby_idf_ll);
+        row[c++] = sf(h.xby_hyperscore); row[c++] = sf(h.xby_series_cont); row[c++] = sf(h.xby_coel_p); row[c++] = sf(h.xby_gauss_corr);
+        row[c++] = sf(h.xby_ppm_rms); row[c++] = sf(h.xby_int_frac);
+        row[c++] = sf(h.lib_int_frac); row[c++] = sf(h.lib_log_ratio_mad); row[c++] = sf(h.frag_rt_disp);
+        row[c++] = sf(h.ms1_ms2_rt_diff); row[c++] = sf(h.ms1_ms2_area_ratio);
+        row[c++] = sf(h.nnls_frac); row[c++] = sf(h.nnls_cos); row[c++] = sf(h.nnls_interf_frac); row[c++] = sf(h.nnls_r2_gain); row[c++] = sf(h.nnls_n_comp);
+        row[c++] = sf(h.all_lib_cos_demux); row[c++] = sf(h.all_lib_cos_lin_demux); row[c++] = sf(h.all_lib_cos_log_demux);
+        row[c++] = sf(h.all_n_matched); row[c++] = sf(h.all_n_demux); row[c++] = sf(h.all_matched_lib_frac_demux);
+        row[c++] = sf(h.all_idf_dem); row[c++] = sf(h.all_idf_w); row[c++] = sf(h.all_coel_p_wmean); row[c++] = sf(h.all_frag_bg_snr); row[c++] = sf(h.all_w_abs_ppm);
+        row[c++] = sf(h.sec_n_demux); row[c++] = sf(h.sec_n_both); row[c++] = sf(h.sec_idf_dem); row[c++] = sf(h.sec_idf_w); row[c++] = sf(h.sec_coel_p); row[c++] = sf(h.sec_w_abs_ppm);
+        row[c++] = sf(h.ms1_ppm_trace_std); row[c++] = sf(h.ms1_iso_m1_err); row[c++] = sf(h.ms1_m0_frac_scans); row[c++] = sf(h.ms1_m1_frac_scans); row[c++] = sf(h.coel_apex_spec_cos);
+        row[c++] = sf(h.comp_n_unshared); row[c++] = sf(h.comp_frac_unshared); row[c++] = sf(h.comp_n_shared_stronger); row[c++] = sf(h.comp_score_gap);
+        row[c++] = sf(h.frag_mass_ll); row[c++] = sf(h.all_frag_mass_ll); row[c++] = sf(h.frag_tight_frac);
+    }
+    py::dict d;
+    d["prec_idx"] = prec_idx; d["peak_rank"] = peak_rank; d["apex_scan_idx"] = apex_scan_idx;
+    d["rt_apex"] = rt_apex; d["fwhm_scans"] = fwhm_scans; d["is_staggered"] = is_staggered;
+    d["rank_score"] = rank_score;
+    d["frag_med_ppm"] = frag_med_ppm; d["frag_mad_ppm"] = frag_mad_ppm;
+    d["ms1_ppm"] = ms1_ppm; d["ms1_area"] = ms1_area; d["xic_area"] = xic_area;
+    d["frag_areas"] = frag_areas;
+    d["X_base"] = X_base;
     return d;
 }
 
@@ -475,11 +586,18 @@ PYBIND11_MODULE(_cupella_ext, m) {
         py::bytes seq_buf,
         py::array_t<int32_t, py::array::c_style | py::array::forcecast> seq_off,
         py::array_t<uint8_t, py::array::c_style | py::array::forcecast> use_xby,
-        bool run_nnls
+        bool run_nnls,
+        py::array_t<float, py::array::c_style | py::array::forcecast> prec_pred_rt,
+        double rt_sigma,
+        int min_frag_hits,
+        double ms1_sig_ppm,
+        bool pack_matrix,
+        double ms2_sig_ppm
     ) {
         const int64_t np = static_cast<int64_t>(prec_mz.size());
         const int8_t* wp = (win_parity.size() == win_scans.size()) ? win_parity.data() : nullptr;
         const int32_t* ppid = (prec_pair_id.size() == np) ? prec_pair_id.data() : nullptr;
+        const float* pprt = (prec_pred_rt.size() == np) ? prec_pred_rt.data() : nullptr;
         char* sbuf_raw = nullptr; py::ssize_t sbuf_len = 0;
         PYBIND11_BYTES_AS_STRING_AND_SIZE(seq_buf.ptr(), &sbuf_raw, &sbuf_len);
         const char* sbuf = (seq_off.size() > 1 && sbuf_len > 0) ? sbuf_raw : nullptr;
@@ -497,10 +615,10 @@ PYBIND11_MODULE(_cupella_ext, m) {
                 frag_offsets.data(), frag_mz.data(), frag_int.data(),
                 ms2_tol_ppm, ms2_shift_ppm, ms1_tol_ppm, ms1_shift_ppm,
                 sigma_scans, top_p, n_threads, raw_pick_mix,
-                ppid, sbuf, soff, ux, run_nnls
+                ppid, sbuf, soff, ux, run_nnls, pprt, rt_sigma, min_frag_hits, ms2_sig_ppm
             );
         }
-        return dia_hits_to_dict(hits);
+        return pack_matrix ? dia_hits_to_packed_dict(hits, ms2_tol_ppm, ms1_sig_ppm) : dia_hits_to_dict(hits);
     }, py::arg("run"), py::arg("win_scans"), py::arg("win_parity"), py::arg("ms1_idx"),
        py::arg("prec_global_idx"), py::arg("prec_mz"), py::arg("prec_charge"),
        py::arg("rt_lo"), py::arg("rt_hi"), py::arg("frag_offsets"),
@@ -513,7 +631,19 @@ PYBIND11_MODULE(_cupella_ext, m) {
        py::arg("seq_buf") = py::bytes(),
        py::arg("seq_off") = py::array_t<int32_t>(),
        py::arg("use_xby") = py::array_t<uint8_t>(),
-       py::arg("run_nnls") = true);
+       py::arg("run_nnls") = true,
+       py::arg("prec_pred_rt") = py::array_t<float>(),
+       py::arg("rt_sigma") = 0.0,
+       py::arg("min_frag_hits") = 3,
+       py::arg("ms1_sig_ppm") = 5.0,
+       py::arg("pack_matrix") = false,
+       py::arg("ms2_sig_ppm") = 2.0);
+
+    m.def("dia_packed_feature_names", []() {
+        py::list out;
+        for (py::ssize_t i = 0; i < kDiaPackedNFeat; ++i) out.append(std::string(kDiaPackedFeatNames[i]));
+        return out;
+    });
 
     m.def("fit_l2_logistic_irls_indexed", [](
         py::array_t<float, py::array::c_style | py::array::forcecast> X_base,
@@ -524,7 +654,7 @@ PYBIND11_MODULE(_cupella_ext, m) {
         py::array_t<double, py::array::c_style | py::array::forcecast> inv_sd,
         double lam,
         py::array_t<double, py::array::c_style | py::array::forcecast> theta0,
-        int max_iter, int n_threads
+        int max_iter, int n_threads, double neg_weight
     ) {
         int64_t d_b = (X_base.ndim() == 2) ? static_cast<int64_t>(X_base.shape(1)) : 0;
         int64_t d_d = (X_dyn.ndim() == 2) ? static_cast<int64_t>(X_dyn.shape(1)) : 0;
@@ -536,11 +666,13 @@ PYBIND11_MODULE(_cupella_ext, m) {
             res = fit_l2_logistic_irls_indexed(
                 X_base.data(), d_b, xd, d_d,
                 idx.data(), static_cast<int64_t>(idx.size()),
-                y.data(), mu.data(), inv_sd.data(), lam, t0, max_iter, n_threads
+                y.data(), mu.data(), inv_sd.data(), lam, t0, max_iter, n_threads, neg_weight
             );
         }
         return py::make_tuple(vec_to_np(res.theta), res.converged, res.n_iter);
-    });
+    }, py::arg("X_base"), py::arg("X_dyn"), py::arg("idx"), py::arg("y"),
+       py::arg("mu"), py::arg("inv_sd"), py::arg("lam"), py::arg("theta0"),
+       py::arg("max_iter"), py::arg("n_threads"), py::arg("neg_weight") = 1.0);
 
     m.def("score_linear_indexed", [](
         py::array_t<float, py::array::c_style | py::array::forcecast> X_base,
@@ -561,6 +693,60 @@ PYBIND11_MODULE(_cupella_ext, m) {
                 X_base.data(), d_b, xd, d_d,
                 idx.data(), static_cast<int64_t>(idx.size()),
                 mu.data(), inv_sd.data(), theta.data(), n_threads
+            );
+        }
+        return vec_to_np(out);
+    });
+
+    m.def("fit_resmlp_indexed", [](
+        py::array_t<float, py::array::c_style | py::array::forcecast> X_base,
+        py::array_t<float, py::array::c_style | py::array::forcecast> X_dyn,
+        py::array_t<int32_t, py::array::c_style | py::array::forcecast> tr_idx,
+        py::array_t<float, py::array::c_style | py::array::forcecast> y_tr,
+        py::array_t<int32_t, py::array::c_style | py::array::forcecast> va_idx,
+        py::array_t<float, py::array::c_style | py::array::forcecast> y_va,
+        py::array_t<double, py::array::c_style | py::array::forcecast> mu,
+        py::array_t<double, py::array::c_style | py::array::forcecast> inv_sd,
+        py::array_t<double, py::array::c_style | py::array::forcecast> theta_lin,
+        int hidden, double neg_weight, double lr, double weight_decay,
+        int max_epochs, int patience, uint64_t seed, int n_threads
+    ) {
+        int64_t d_b = (X_base.ndim() == 2) ? static_cast<int64_t>(X_base.shape(1)) : 0;
+        int64_t d_d = (X_dyn.ndim() == 2) ? static_cast<int64_t>(X_dyn.shape(1)) : 0;
+        const float* xd = (d_d > 0) ? X_dyn.data() : nullptr;
+        ResMlpResult res;
+        {
+            py::gil_scoped_release rel;
+            res = fit_resmlp_indexed(
+                X_base.data(), d_b, xd, d_d,
+                tr_idx.data(), static_cast<int64_t>(tr_idx.size()), y_tr.data(),
+                va_idx.data(), static_cast<int64_t>(va_idx.size()), y_va.data(),
+                mu.data(), inv_sd.data(), theta_lin.data(),
+                hidden, neg_weight, lr, weight_decay, max_epochs, patience, seed, n_threads
+            );
+        }
+        return py::make_tuple(vec_to_np(res.params), res.base_val_loss, res.best_val_loss, res.best_epoch);
+    });
+
+    m.def("score_resmlp_indexed", [](
+        py::array_t<float, py::array::c_style | py::array::forcecast> X_base,
+        py::array_t<float, py::array::c_style | py::array::forcecast> X_dyn,
+        py::array_t<int32_t, py::array::c_style | py::array::forcecast> idx,
+        py::array_t<double, py::array::c_style | py::array::forcecast> mu,
+        py::array_t<double, py::array::c_style | py::array::forcecast> inv_sd,
+        py::array_t<double, py::array::c_style | py::array::forcecast> params,
+        int hidden, int n_threads
+    ) {
+        int64_t d_b = (X_base.ndim() == 2) ? static_cast<int64_t>(X_base.shape(1)) : 0;
+        int64_t d_d = (X_dyn.ndim() == 2) ? static_cast<int64_t>(X_dyn.shape(1)) : 0;
+        const float* xd = (d_d > 0) ? X_dyn.data() : nullptr;
+        std::vector<double> out;
+        {
+            py::gil_scoped_release rel;
+            out = score_resmlp_indexed(
+                X_base.data(), d_b, xd, d_d,
+                idx.data(), static_cast<int64_t>(idx.size()),
+                mu.data(), inv_sd.data(), params.data(), hidden, n_threads
             );
         }
         return vec_to_np(out);
@@ -686,6 +872,40 @@ PYBIND11_MODULE(_cupella_ext, m) {
         d["frag_mz"] = vec_to_np(res.frag_mz);
         d["frag_int"] = vec_to_np(res.frag_int);
         return d;
+    });
+
+
+    m.def("compete_dia_fragments", [](
+        py::array_t<double, py::array::c_style | py::array::forcecast> scores,
+        py::array_t<int32_t, py::array::c_style | py::array::forcecast> prec_idx,
+        py::array_t<int32_t, py::array::c_style | py::array::forcecast> pair_id,
+        py::array_t<int32_t, py::array::c_style | py::array::forcecast> decoy_rank,
+        py::array_t<int32_t, py::array::c_style | py::array::forcecast> run_idx,
+        py::array_t<int32_t, py::array::c_style | py::array::forcecast> strip_idx,
+        py::array_t<float, py::array::c_style | py::array::forcecast> rt_apex,
+        py::array_t<double, py::array::c_style | py::array::forcecast> frag_areas,
+        py::array_t<int64_t, py::array::c_style | py::array::forcecast> foff_lib,
+        py::array_t<double, py::array::c_style | py::array::forcecast> fmz_lib,
+        py::array_t<double, py::array::c_style | py::array::forcecast> run_ms2_tol_ppm,
+        py::array_t<double, py::array::c_style | py::array::forcecast> run_rt_tol_min,
+        double sc_cut, double floor_sc, double max_sc, int min_unclaimed, int n_threads
+    ) {
+        if (frag_areas.ndim() != 2) throw std::runtime_error("frag_areas must be 2D");
+        int64_t n = scores.size();
+        int n_cols = static_cast<int>(frag_areas.shape(1));
+        int n_runs = static_cast<int>(run_ms2_tol_ppm.size());
+        std::vector<double> out;
+        {
+            py::gil_scoped_release rel;
+            out = compete_dia_fragments_cpp(
+                scores.data(), prec_idx.data(), pair_id.data(), decoy_rank.data(),
+                run_idx.data(), strip_idx.data(), rt_apex.data(), frag_areas.data(),
+                n, n_cols, foff_lib.data(), fmz_lib.data(),
+                run_ms2_tol_ppm.data(), run_rt_tol_min.data(), n_runs,
+                sc_cut, floor_sc, max_sc, min_unclaimed, n_threads
+            );
+        }
+        return vec_to_np(out);
     });
 
     m.def("nnls", [](

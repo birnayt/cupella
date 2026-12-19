@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.2.0] - 2026-12-19
+
+### Added
+- **Mass-consistent, iRT-propagated DIA decoys (`lib_core.hpp`, `engine.py`):** Stationary-preserving mass-ordered cyclic-CDF mutations at positions `1` and `L-2` (keeping `0` and `L-1` intact, replacing ~25 stratified `b2+`/`y2+` CDF tables) paired with a blind 41-parameter length-aware AA-count Ridge differential `iRT` model (matching NumPy to `2.56e-12`). Cuts *E. coli* 6-frag non-carryover precursor eFDP from `2.00%` to `1.21%` (`1.00%` archaeal-only, `1.69%` raw) and protein non-carryover eFDP to `1.36%`.
+- **Progressive Pass-1 DIA calibration & guard-overlap splitting (`engine.py`):** 2–3-round progressive warmup (`30k -> 70k -> 110k` pairs) with fast 2-fold OOF IRLS anchor bootstrap, plus dimensionless guard-overlap splitting (`width < 0.25 * min_enclosing_width`) so narrow 1-Da overlaps are not treated as staggered. Lifts HeLa 0.5h Pass-1 anchors from `0` to `1,803` (`21,007 -> 29,540` precursors, `3,511 -> 4,360` proteins, protein eFDP `3.00% -> 2.11%`, `295.95 s -> 247.64 s`).
+- **Dual-scale top-12 DIA scoring (`dia_core.hpp`, `bindings.cpp`, `library.py`):** Default `max_frags_per_prec` raised to `12` with core top-6 and secondary `#7–#12` features scored separately (avoiding weak-transition dilution), density-aware Student-t(`df=4`) MS2 tolerance multiplier, `sqrt(2)` FWHM/Gaussian correction, and optional `pyarrow` TSV loading (`[fast-io]`, bit-identical to `pandas`).
+- **Parallel C++20 fragment-level peak competition (`dia_core.hpp`, `bindings.cpp`):** Strictly T/D-blind greedy competition per `(run, strip)` bucket (`compete_dia_fragments_cpp`, OpenMP-parallel, `1t == Nt` bit-identical, demoting peaks retaining `< 2` unclaimed fragments from distinct `pair_id`s).
+- **Deterministic nonlinear DIA rescoring & 3-fold cross-fit cross-run tail alignment (`engine.py`):** Peptide-grouped CV `HistGradientBoostingClassifier` + L2-logistic IRLS blend (`0.8 / 0.2`, `1t == Nt` bit-identical via `threadpoolctl`, with zero-dependency C++20 residual-MLP fallback), plus `_tail_align_multirun_scores` mapping each run to 3-fold `pair_id`-cross-fit empirical decoy survival `-log((1 + #{D_r >= s}) / (1 + N_{D,r}))` (`+4,150` HYE 4-run precursors, `+462` proteins vs. raw `max_r`).
+- **5-fold cross-fit protein-group FDR (`fdr.py`):** Cross-fits monotone isotonic (PAVA) single-peptide PEPs across 5 protein-group-disjoint folds assigned by `BLAKE2b` + `SplitMix64` finalizer of the canonical leading protein name, reducing 160-replicate `100T/6000N` exchangeable simulation FDP from `1.44% / 5.52%` to `0.52% / 4.64%` at nominal `1% / 5%`.
+- **Spectrum-content-fingerprint run ordering (`engine.py`):** Canonicalizes multi-run ordering by spectrum-content fingerprint (`_run_content_fingerprint`) and replaces strided subsampling with `SplitMix64`-hashed `_hash_subsample`, achieving bit-identical invariance (`max |diff| = 0.0`) across both CLI reordering and filename renaming on DDA and DIA.
+- **Contract hardening & constant audit (`dda_core.hpp`, `mzml_reader.hpp`, `engine.py`, `tests/test_cupella.py`, `C3_CONSTANT_AUDIT.md`):** Label-free exact-float DDA tie-breaking, strict MGF `PEPMASS`/peak validation (exit `2` on malformed input), design-TSV `run_id` validation, direct fast-kernel-vs-twin numeric parity assertion (`< 1e-12`), multi-run DIA quant/competition/tail-alignment tests (`23` tests total), and `C3_CONSTANT_AUDIT.md` (`0.5x / 2x` sweep + 46 DDA ablations).
+
+### Changed
+- Aligned package wording from `entrapment-calibrated` to `entrapment-audited` across `pyproject.toml`, `CITATION.cff`, `__init__.py`, `cli.py`, `fdr.py`, and `engine.py`.
+- Added `scikit-learn>=1.3` to core dependencies in `pyproject.toml` and optional `fast-io = ["pyarrow>=12.0"]`.
+- DIA MaxLFQ protein quantification uses the top 6 library transitions (`fa_0..fa_5`) while all 12 contribute to identification scoring and fragment competition, keeping HYE 4-run medians accurate (`Yeast +1.001`, shared `*E. coli* -1.979`) at `0.15–0.50%` missingness.
+- Verified on 4 newly acquired sealed PRIDE holdout runs (`Fig2HeLa_1h_DIA`, `AIF_Yeast_01`, `yeast_ups1_50fmol_r2`, `DDA_HYE_CondA_Alpha_01` FTMS DDA).
+
 All notable changes to CUPELLA are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),

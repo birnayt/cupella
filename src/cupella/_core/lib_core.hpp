@@ -48,65 +48,168 @@ inline int aa_to_idx20(char c) {
 
 inline bool is_safe_mass_shift(double dm) {
     double a = std::abs(dm);
-    if (a < 0.05) return false;                              // identical / I-L / Q-K
-    if (std::abs(a - MASS_C13_DIFF) < 0.05) return false;    // 13C M+1 bleed-through
+    if (a < 0.05) return false;                                // identical / I-L / Q-K
+    if (std::abs(a - MASS_C13_DIFF) < 0.05) return false;      // 13C M+1 bleed-through
     if (std::abs(a - 2.0 * MASS_C13_DIFF) < 0.05) return false; // 13C M+2 bleed-through
     return true;
 }
 
-// Stationary-preserving cyclic-CDF discrete transport table over N states ordered by mass.
+// Stationary-preserving cyclic-CDF discrete transport table over 20 states ordered by mass.
 // If X ~ p and U ~ Uniform(0, 1), then V = (F(X) + U * p(X) + offset) mod 1 is exactly Uniform(0, 1),
-// so Y = F^{-1}(V) has exact marginal distribution p (zero depletion of frequent residues/dipeptides)
+// so Y = F^{-1}(V) has exact marginal distribution p (zero depletion of frequent residues)
 // while guaranteeing Y != X whenever max_x p(x) <= offset <= 1 - max_x p(x).
-struct MassOrderedCDF {
-    std::vector<int> state_id;  // ordered states (0..N-1)
-    std::vector<double> cdf;    // cumulative probabilities, length N
-    std::vector<double> start;  // indexed by raw state id: interval start F(x)
-    std::vector<double> prob;   // indexed by raw state id: interval width p(x)
+struct MassOrderedCDF20 {
+    std::array<double, 20> cdf{};
+    std::array<double, 20> start{};
+    std::array<double, 20> prob{};
 
-    void build(int n_states, const std::vector<double>& weights, const std::vector<int>& order) {
-        state_id = order;
-        cdf.assign(order.size(), 0.0);
-        start.assign(static_cast<size_t>(n_states), 0.0);
-        prob.assign(static_cast<size_t>(n_states), 0.0);
+    void build(const std::array<double, 20>& weights) {
         double tot = 0.0;
-        for (int s : order) tot += std::max(0.0, weights[static_cast<size_t>(s)]);
-        if (tot <= 0.0) {
-            double u = 1.0 / static_cast<double>(std::max<size_t>(1, order.size()));
-            double acc = 0.0;
-            for (size_t i = 0; i < order.size(); ++i) {
-                int s = order[i];
-                start[static_cast<size_t>(s)] = acc;
-                prob[static_cast<size_t>(s)] = u;
-                acc += u;
-                cdf[i] = acc;
-            }
-            if (!cdf.empty()) cdf.back() = 1.0;
-            return;
-        }
+        for (int i = 0; i < 20; ++i) tot += std::max(0.0, weights[static_cast<size_t>(i)]);
         double acc = 0.0;
-        for (size_t i = 0; i < order.size(); ++i) {
-            int s = order[i];
-            double p = std::max(0.0, weights[static_cast<size_t>(s)]) / tot;
-            start[static_cast<size_t>(s)] = acc;
-            prob[static_cast<size_t>(s)] = p;
+        for (int i = 0; i < 20; ++i) {
+            double p = (tot > 0.0) ? (std::max(0.0, weights[static_cast<size_t>(i)]) / tot) : 0.05;
+            start[static_cast<size_t>(i)] = acc;
+            prob[static_cast<size_t>(i)] = p;
             acc += p;
-            cdf[i] = acc;
+            cdf[static_cast<size_t>(i)] = acc;
         }
-        if (!cdf.empty()) cdf.back() = 1.0;
+        cdf[19] = 1.0;
     }
 
     int transport(int cur_state, double u01, double offset) const {
-        if (state_id.empty()) return cur_state;
-        double st = (cur_state >= 0 && static_cast<size_t>(cur_state) < start.size()) ? start[static_cast<size_t>(cur_state)] : 0.0;
-        double pr = (cur_state >= 0 && static_cast<size_t>(cur_state) < prob.size()) ? prob[static_cast<size_t>(cur_state)] : 0.0;
+        double st = (cur_state >= 0 && cur_state < 20) ? start[static_cast<size_t>(cur_state)] : 0.0;
+        double pr = (cur_state >= 0 && cur_state < 20) ? prob[static_cast<size_t>(cur_state)] : 0.0;
         double v = st + u01 * pr + offset;
         v -= std::floor(v);
         auto it = std::upper_bound(cdf.begin(), cdf.end(), v);
-        size_t idx = (it == cdf.end()) ? (cdf.size() - 1) : static_cast<size_t>(it - cdf.begin());
-        return state_id[idx];
+        return (it == cdf.end()) ? 19 : static_cast<int>(it - cdf.begin());
     }
 };
+
+// Solve a small dense linear system A * x = b (N x N) via Gaussian elimination with partial pivoting.
+template <int N>
+inline bool solve_linear_dense(std::array<std::array<double, N + 1>, N>& aug, std::array<double, N>& x) {
+    for (int col = 0; col < N; ++col) {
+        int piv = col;
+        double best = std::abs(aug[static_cast<size_t>(col)][static_cast<size_t>(col)]);
+        for (int r = col + 1; r < N; ++r) {
+            double v = std::abs(aug[static_cast<size_t>(r)][static_cast<size_t>(col)]);
+            if (v > best) {
+                best = v;
+                piv = r;
+            }
+        }
+        if (!(best > 1e-12)) return false;
+        if (piv != col) std::swap(aug[static_cast<size_t>(piv)], aug[static_cast<size_t>(col)]);
+        const double inv_p = 1.0 / aug[static_cast<size_t>(col)][static_cast<size_t>(col)];
+        for (int c = col; c <= N; ++c) aug[static_cast<size_t>(col)][static_cast<size_t>(c)] *= inv_p;
+        for (int r = col + 1; r < N; ++r) {
+            const double f = aug[static_cast<size_t>(r)][static_cast<size_t>(col)];
+            if (f == 0.0) continue;
+            for (int c = col; c <= N; ++c) {
+                aug[static_cast<size_t>(r)][static_cast<size_t>(c)] -= f * aug[static_cast<size_t>(col)][static_cast<size_t>(c)];
+            }
+        }
+    }
+    for (int r = N - 1; r >= 0; --r) {
+        double s = aug[static_cast<size_t>(r)][static_cast<size_t>(N)];
+        for (int c = r + 1; c < N; ++c) s -= aug[static_cast<size_t>(r)][static_cast<size_t>(c)] * x[static_cast<size_t>(c)];
+        x[static_cast<size_t>(r)] = s;
+    }
+    return true;
+}
+
+// Fit a blind, length-aware 41-parameter Ridge model (20 AA counts + 20 AA counts/L + intercept)
+// from library target sequences to library iRT (single-threaded for bit-identical 1t == Nt parity).
+// Used solely to propagate the differential iRT shift across the two mutated terminal loci so that
+// each decoy's (precursor_mz, iRT, fragment_mz) stays mutually consistent with its mutated sequence.
+inline void fit_blind_aa_irt_weights(
+    const std::vector<std::string>& tgt_seq,
+    const double* tgt_irt,
+    const int64_t* tgt_foff,
+    double irt_lo,
+    double irt_hi,
+    std::array<double, 20>& w_irt,
+    std::array<double, 20>& w_irt_invL
+) {
+    w_irt.fill(0.0);
+    w_irt_invL.fill(0.0);
+    if (!std::isfinite(irt_lo) || !std::isfinite(irt_hi) || (irt_hi - irt_lo) < 1e-6) return;
+
+    const int64_t n_tgt = static_cast<int64_t>(tgt_seq.size());
+    const int64_t step = std::max<int64_t>(1, n_tgt / 120000);
+    std::array<std::array<double, 42>, 41> aug{};
+    for (auto& row : aug) row.fill(0.0);
+
+    int64_t n_fit = 0;
+    std::array<double, 20> cnt{};
+    std::array<int, 20> active{};
+    for (int64_t i = 0; i < n_tgt; i += step) {
+        const std::string& seq = tgt_seq[static_cast<size_t>(i)];
+        if (seq.size() < 5 || (tgt_foff[i + 1] - tgt_foff[i]) < 3) continue;
+        const double y = tgt_irt[i];
+        if (!std::isfinite(y)) continue;
+        const double invL = 1.0 / static_cast<double>(seq.size());
+        cnt.fill(0.0);
+        int n_act = 0;
+        for (char c : seq) {
+            int j = aa_to_idx20(c);
+            if (j < 0) continue;
+            if (cnt[static_cast<size_t>(j)] == 0.0) active[static_cast<size_t>(n_act++)] = j;
+            cnt[static_cast<size_t>(j)] += 1.0;
+        }
+        std::sort(active.begin(), active.begin() + n_act);
+        for (int a = 0; a < n_act; ++a) {
+            const int ja = active[static_cast<size_t>(a)];
+            const double ca = cnt[static_cast<size_t>(ja)];
+            const double caL = ca * invL;
+            aug[static_cast<size_t>(ja)][40] += ca;
+            aug[static_cast<size_t>(20 + ja)][40] += caL;
+            aug[static_cast<size_t>(ja)][41] += ca * y;
+            aug[static_cast<size_t>(20 + ja)][41] += caL * y;
+            for (int b = a; b < n_act; ++b) {
+                const int jb = active[static_cast<size_t>(b)];
+                const double cb = cnt[static_cast<size_t>(jb)];
+                const double cc = ca * cb;
+                const double ccL = cc * invL;
+                const double ccL2 = ccL * invL;
+                aug[static_cast<size_t>(ja)][static_cast<size_t>(jb)] += cc;
+                aug[static_cast<size_t>(ja)][static_cast<size_t>(20 + jb)] += ccL;
+                if (ja != jb) {
+                    aug[static_cast<size_t>(jb)][static_cast<size_t>(20 + ja)] += ccL;
+                }
+                aug[static_cast<size_t>(20 + ja)][static_cast<size_t>(20 + jb)] += ccL2;
+            }
+        }
+        aug[40][40] += 1.0;
+        aug[40][41] += y;
+        ++n_fit;
+    }
+    if (n_fit < 50) return;
+
+    // Symmetrize upper triangle into lower triangle and add scale-invariant Ridge penalty
+    for (int r = 0; r < 41; ++r) {
+        for (int c = r + 1; c < 41; ++c) {
+            aug[static_cast<size_t>(c)][static_cast<size_t>(r)] = aug[static_cast<size_t>(r)][static_cast<size_t>(c)];
+        }
+    }
+    const double lam = std::max(1.0, 1e-4 * static_cast<double>(n_fit));
+    for (int j = 0; j < 40; ++j) aug[static_cast<size_t>(j)][static_cast<size_t>(j)] += lam;
+    aug[40][40] += 1e-9;
+
+    std::array<double, 41> sol{};
+    if (!solve_linear_dense<41>(aug, sol)) return;
+    for (int j = 0; j < 20; ++j) {
+        if (!std::isfinite(sol[static_cast<size_t>(j)]) || !std::isfinite(sol[static_cast<size_t>(20 + j)])) {
+            w_irt.fill(0.0);
+            w_irt_invL.fill(0.0);
+            return;
+        }
+        w_irt[static_cast<size_t>(j)] = sol[static_cast<size_t>(j)];
+        w_irt_invL[static_cast<size_t>(j)] = sol[static_cast<size_t>(20 + j)];
+    }
+}
 
 inline double ch2_fallback(double orig_m, int k, int64_t f, int64_t i, uint8_t fz, double mz_lo, double mz_hi) {
     constexpr double MASS_CH2 = 14.0156500642;
@@ -121,14 +224,13 @@ inline double ch2_fallback(double orig_m, int k, int64_t f, int64_t i, uint8_t f
 } // namespace detail_lib
 
 // Build target + m paired terminal-mutated decoy precursors using exact stationary-preserving
-// cyclic-CDF transport (disjoint slices, 1t == Nt, 100% blind to protein/species labels!).
-// Keeping the interior sequence seq[2..L-3] intact preserves HCD cleavage motifs (e.g. N-terminal
-// to Proline / C-terminal to aliphatic residues), peptide mass defect, and interior PTMs via
-// exact delta-m/z propagation. Mutating the N-terminal locus (pos 0..1 when b2+ is selected,
-// else pos 1) and C-terminal penultimate locus (pos L-2, conditioned on L-1 when y2+ is selected)
-// via cyclic-CDF transport over the library's own empirical (Dirichlet-smoothed) ion-selection
-// marginals preserves exact marginal fragment-m/z and residue-frequency parity between targets
-// and decoys without depleting frequent amino acids or colliding with C13 isotopes.
+// mass-ordered cyclic-CDF transport at positions 1 and L-2 (disjoint slices, 1t == Nt, 100% blind
+// to protein/species labels). Keeping pos 0, interior seq[2..L-3], and pos L-1 intact shifts every
+// b2..b_{L-1} and y2..y_{L-1} ion while preserving N-terminal identity, tryptic C-terminus,
+// HCD cleavage motifs, and peptide mass defect via exact delta-m/z propagation.
+// Each decoy's precursor m/z matches its mutated sequence and its iRT is shifted by the blind
+// length-aware differential AA-composition model so (precursor_mz, iRT, fragment_mz) stays jointly
+// consistent across targets and decoys.
 // ion_type_code: 0='b', 1='y', 2=other/shift.
 inline BuiltDecoyLib expand_library_with_decoys(
     const std::vector<std::string>& tgt_seq,
@@ -154,17 +256,14 @@ inline BuiltDecoyLib expand_library_with_decoys(
     std::unordered_set<std::string> forbidden_il;
     forbidden_il.reserve(static_cast<size_t>(n_tgt) * 2 + 16);
 
-    // Measure empirical library fragment m/z envelope and terminal-residue marginals (blind, deterministic).
+    // Measure empirical library m/z, iRT, and terminal-residue marginals at pos 1 and pos L-2.
+    // Smooth with a uniform Dirichlet prior (alpha = 200 total, 10 per AA) for tiny libraries.
     double lib_mz_lo = 1e9, lib_mz_hi = 0.0;
     double lib_pmz_lo = 1e9, lib_pmz_hi = 0.0;
-    std::vector<double> cnt_all_p1(20, 0.0), cnt_all_p2(20, 0.0);
-    std::vector<double> cnt_b3_p1(20, 0.0), cnt_b4_p1(20, 0.0);
-    std::vector<double> cnt_y2_p2(20, 0.0), cnt_y3_p2(20, 0.0), cnt_y4_p2(20, 0.0);
-    std::vector<std::vector<double>> cnt_y2_ct(20, std::vector<double>(20, 0.0));
-    std::vector<double> cnt_b2_dp(400, 0.0);
-
-    std::vector<int8_t> prec_b_strat(static_cast<size_t>(n_tgt), 2); // 0: min_b==2, 1: min_b==3, 2: >=4/none
-    std::vector<int8_t> prec_y_strat(static_cast<size_t>(n_tgt), 2); // 0: min_y==2, 1: min_y==3, 2: >=4/none
+    double lib_irt_lo = 1e9, lib_irt_hi = -1e9;
+    std::array<double, 20> cnt_p1{}, cnt_p2{};
+    cnt_p1.fill(10.0);
+    cnt_p2.fill(10.0);
 
     for (int64_t i = 0; i < n_tgt; ++i) {
         const std::string& seq = tgt_seq[static_cast<size_t>(i)];
@@ -174,112 +273,38 @@ inline BuiltDecoyLib expand_library_with_decoys(
         if (seq.size() < 5 || (fe - fo) < 3) continue;
         if (tgt_pmz[i] < lib_pmz_lo) lib_pmz_lo = tgt_pmz[i];
         if (tgt_pmz[i] > lib_pmz_hi) lib_pmz_hi = tgt_pmz[i];
-        int min_b = 99, min_y = 99;
+        if (std::isfinite(tgt_irt[i])) {
+            if (tgt_irt[i] < lib_irt_lo) lib_irt_lo = tgt_irt[i];
+            if (tgt_irt[i] > lib_irt_hi) lib_irt_hi = tgt_irt[i];
+        }
         for (int64_t f = fo; f < fe; ++f) {
             double m = tgt_fmz[f];
             if (m < lib_mz_lo) lib_mz_lo = m;
             if (m > lib_mz_hi) lib_mz_hi = m;
-            uint8_t fz = std::max<uint8_t>(1, tgt_fz[f]);
-            if (fz == 1) {
-                if (tgt_ftype[f] == 0 && tgt_fnum[f] < min_b) min_b = tgt_fnum[f];
-                if (tgt_ftype[f] == 1 && tgt_fnum[f] < min_y) min_y = tgt_fnum[f];
-            }
         }
-        int8_t bs = (min_b == 2) ? 0 : ((min_b == 3) ? 1 : 2);
-        int8_t ys = (min_y == 2) ? 0 : ((min_y == 3) ? 1 : 2);
-        prec_b_strat[static_cast<size_t>(i)] = bs;
-        prec_y_strat[static_cast<size_t>(i)] = ys;
-
-        int i0 = aa_to_idx20(seq[0]);
         int i1 = aa_to_idx20(seq[1]);
         int il2 = aa_to_idx20(seq[seq.size() - 2]);
-        int il1 = aa_to_idx20(seq[seq.size() - 1]);
-        if (i0 < 0 || i1 < 0 || il2 < 0 || il1 < 0) continue;
-
-        cnt_all_p1[static_cast<size_t>(i1)] += 1.0;
-        cnt_all_p2[static_cast<size_t>(il2)] += 1.0;
-        if (bs == 0) cnt_b2_dp[static_cast<size_t>(i0 * 20 + i1)] += 1.0;
-        else if (bs == 1) cnt_b3_p1[static_cast<size_t>(i1)] += 1.0;
-        else cnt_b4_p1[static_cast<size_t>(i1)] += 1.0;
-
-        if (ys == 0) {
-            cnt_y2_p2[static_cast<size_t>(il2)] += 1.0;
-            cnt_y2_ct[static_cast<size_t>(il1)][static_cast<size_t>(il2)] += 1.0;
-        } else if (ys == 1) {
-            cnt_y3_p2[static_cast<size_t>(il2)] += 1.0;
-        } else {
-            cnt_y4_p2[static_cast<size_t>(il2)] += 1.0;
-        }
+        if (i1 >= 0) cnt_p1[static_cast<size_t>(i1)] += 1.0;
+        if (il2 >= 0) cnt_p2[static_cast<size_t>(il2)] += 1.0;
     }
     if (lib_mz_lo > lib_mz_hi) { lib_mz_lo = 200.0; lib_mz_hi = 1800.0; }
     if (lib_pmz_lo > lib_pmz_hi) { lib_pmz_lo = 350.0; lib_pmz_hi = 1250.0; }
+    if (lib_irt_lo > lib_irt_hi) { lib_irt_lo = 0.0; lib_irt_hi = 0.0; }
     const double mz_lo = std::clamp(lib_mz_lo - 1.0, 50.0, 1000.0);
     const double mz_hi = std::clamp(lib_mz_hi + 1.0, 400.0, 4000.0);
 
-    // Hierarchical Dirichlet-smoothed mass-ordered CDFs (alpha = 20 pseudo-counts; smooth for tiny libraries).
-    std::vector<int> ord20(20);
-    std::iota(ord20.begin(), ord20.end(), 0);
+    MassOrderedCDF20 cdf_p1, cdf_p2;
+    cdf_p1.build(cnt_p1);
+    cdf_p2.build(cnt_p2);
 
-    auto normalize_vec = [](const std::vector<double>& v) {
-        double s = 0.0;
-        for (double x : v) s += x;
-        std::vector<double> out(v.size(), 1.0 / static_cast<double>(std::max<size_t>(1, v.size())));
-        if (s > 0.0) for (size_t i = 0; i < v.size(); ++i) out[i] = v[i] / s;
-        return out;
-    };
-    auto shrink = [&](const std::vector<double>& cnt, const std::vector<double>& prior_p, double alpha) {
-        std::vector<double> w(cnt.size());
-        for (size_t i = 0; i < cnt.size(); ++i) w[i] = cnt[i] + alpha * prior_p[i];
-        return w;
-    };
-    std::vector<double> unif20(20, 0.05);
-    auto w_all_p1 = shrink(cnt_all_p1, unif20, 20.0);
-    auto w_all_p2 = shrink(cnt_all_p2, unif20, 20.0);
-    auto p_all_p1 = normalize_vec(w_all_p1);
-    auto p_all_p2 = normalize_vec(w_all_p2);
-
-    MassOrderedCDF cdf_b3_p1, cdf_b4_p1, cdf_y3_p2, cdf_y4_p2;
-    cdf_b3_p1.build(20, shrink(cnt_b3_p1, p_all_p1, 20.0), ord20);
-    cdf_b4_p1.build(20, shrink(cnt_b4_p1, p_all_p1, 20.0), ord20);
-    cdf_y3_p2.build(20, shrink(cnt_y3_p2, p_all_p2, 20.0), ord20);
-    cdf_y4_p2.build(20, shrink(cnt_y4_p2, p_all_p2, 20.0), ord20);
-
-    auto w_y2_p2 = shrink(cnt_y2_p2, p_all_p2, 20.0);
-    auto p_y2_p2 = normalize_vec(w_y2_p2);
-    std::array<MassOrderedCDF, 20> cdf_y2_ct;
-    for (int c = 0; c < 20; ++c) {
-        // Restrict tiny-sample prior to amino acids whose y2+ mass >= mz_lo for this C-terminal residue
-        std::vector<double> prior_c(20, 0.0);
-        for (int j = 0; j < 20; ++j) {
-            double y2m = aa_m20[j] + aa_m20[c] + MASS_H2O + MASS_PROTON;
-            prior_c[static_cast<size_t>(j)] = (y2m >= mz_lo) ? p_y2_p2[static_cast<size_t>(j)] : 0.0;
-        }
-        prior_c = normalize_vec(prior_c);
-        cdf_y2_ct[static_cast<size_t>(c)].build(20, shrink(cnt_y2_ct[static_cast<size_t>(c)], prior_c, 20.0), ord20);
-    }
-
-    // b2+ dipeptide CDF sorted strictly by (m(a0) + m(a1)), prior restricted to dipeptides with b2+ >= mz_lo
-    std::vector<int> ord400(400);
-    std::iota(ord400.begin(), ord400.end(), 0);
-    std::sort(ord400.begin(), ord400.end(), [&](int a, int b) {
-        double ma = aa_m20[a / 20] + aa_m20[a % 20];
-        double mb = aa_m20[b / 20] + aa_m20[b % 20];
-        if (ma != mb) return ma < mb;
-        return a < b;
-    });
-    std::vector<double> prior_b2(400, 0.0);
-    for (int d = 0; d < 400; ++d) {
-        double b2m = aa_m20[d / 20] + aa_m20[d % 20] + MASS_PROTON;
-        if (b2m >= mz_lo) prior_b2[static_cast<size_t>(d)] = p_all_p1[static_cast<size_t>(d / 20)] * p_all_p1[static_cast<size_t>(d % 20)];
-    }
-    prior_b2 = normalize_vec(prior_b2);
-    MassOrderedCDF cdf_b2_dp;
-    cdf_b2_dp.build(400, shrink(cnt_b2_dp, prior_b2, 40.0), ord400);
+    std::array<double, 20> w_irt{}, w_irt_invL{};
+    fit_blind_aa_irt_weights(tgt_seq, tgt_irt, tgt_foff, lib_irt_lo, lib_irt_hi, w_irt, w_irt_invL);
 
     struct OneSlot {
         bool valid = false;
         std::vector<std::string> seqs; // 1 + m
-        std::vector<double> pmz;       // 1 + m (exact precursor m/z matching each mutated decoy!)
+        std::vector<double> pmz;       // 1 + m (exact precursor m/z matching each mutated decoy)
+        std::vector<double> irt;       // 1 + m (differentially adjusted iRT matching each mutated decoy)
         std::vector<double> fmz;       // (1 + m) * nf
     };
     std::vector<OneSlot> slots(static_cast<size_t>(n_tgt));
@@ -298,22 +323,16 @@ inline BuiltDecoyLib expand_library_with_decoys(
         const size_t L = seq.size();
         if (L < 5 || nf < 3) continue;
 
-        int i0 = aa_to_idx20(seq[0]);
-        int i1 = aa_to_idx20(seq[1]);
-        int il2 = aa_to_idx20(seq[L - 2]);
-        int il1 = aa_to_idx20(seq[L - 1]);
-        bool term_ok = (i0 >= 0 && i1 >= 0 && il2 >= 0 && il1 >= 0);
+        const int i1 = aa_to_idx20(seq[1]);
+        const int il2 = aa_to_idx20(seq[L - 2]);
+        const bool term_ok = (i1 >= 0 && il2 >= 0);
+        const double invL = 1.0 / static_cast<double>(L);
 
         std::string seq_il = normalize_il(seq);
         uint64_t rng = fnv1a_64(seq_il) ^ 0xA5A55A5A12345678ULL;
         constexpr double INV_2_53 = 1.0 / 9007199254740992.0;
-        double u1 = static_cast<double>(splitmix64(rng) >> 11) * INV_2_53;
-        double u2 = static_cast<double>(splitmix64(rng) >> 11) * INV_2_53;
-
-        int8_t bs = prec_b_strat[static_cast<size_t>(i)];
-        int8_t ys = prec_y_strat[static_cast<size_t>(i)];
-        const MassOrderedCDF& c_b1 = (bs == 1) ? cdf_b3_p1 : cdf_b4_p1;
-        const MassOrderedCDF& c_y2 = (ys == 0 && il1 >= 0) ? cdf_y2_ct[static_cast<size_t>(il1)] : ((ys == 1) ? cdf_y3_p2 : cdf_y4_p2);
+        const double u1 = static_cast<double>(splitmix64(rng) >> 11) * INV_2_53;
+        const double u2 = static_cast<double>(splitmix64(rng) >> 11) * INV_2_53;
 
         OneSlot& sl = slots[static_cast<size_t>(i)];
         sl.valid = true;
@@ -321,6 +340,8 @@ inline BuiltDecoyLib expand_library_with_decoys(
         sl.seqs.push_back(seq);
         sl.pmz.reserve(static_cast<size_t>(1 + n_decoys_per_target));
         sl.pmz.push_back(tgt_pmz[i]);
+        sl.irt.reserve(static_cast<size_t>(1 + n_decoys_per_target));
+        sl.irt.push_back(tgt_irt[i]);
         sl.fmz.resize(static_cast<size_t>(1 + n_decoys_per_target) * static_cast<size_t>(nf));
         for (int64_t f = 0; f < nf; ++f) sl.fmz[static_cast<size_t>(f)] = tgt_fmz[fo + f];
 
@@ -332,36 +353,28 @@ inline BuiltDecoyLib expand_library_with_decoys(
 
         const double denom = static_cast<double>(n_decoys_per_target + 1);
         for (int k = 0; k < n_decoys_per_target; ++k) {
-            double base_off = static_cast<double>(k + 1) / denom;
+            const double base_off = static_cast<double>(k + 1) / denom;
             std::string best_dseq;
             double best_dpmz = tgt_pmz[i];
+            double best_dirt = tgt_irt[i];
             std::vector<double> best_row(static_cast<size_t>(nf), 0.0);
             bool placed = false;
 
             if (term_ok) {
-                for (int att = 0; att < 32; ++att) {
+                for (int att = 0; att < 40; ++att) {
                     // Antithetic offsets (base_off, 1 - base_off) minimize |d_pmz - t_pmz| while keeping
                     // both cyclic-CDF marginals strictly exact; coprime nudge resolves rare collisions.
-                    double nudge = static_cast<double>(att) * 0.03225806451612903;
-                    double off1 = base_off + nudge;
-                    double off2 = (1.0 - base_off) + nudge * 1.618033988749895;
+                    const double nudge = static_cast<double>(att) * 0.03225806451612903;
+                    const double off1 = base_off + nudge;
+                    const double off2 = (1.0 - base_off) + nudge * 1.618033988749895;
 
-                    int n0 = i0, n1 = i1;
-                    if (bs == 0) {
-                        int dp = cdf_b2_dp.transport(i0 * 20 + i1, u1, off1);
-                        n0 = dp / 20;
-                        n1 = dp % 20;
-                    } else {
-                        n1 = c_b1.transport(i1, u1, off1);
-                    }
-                    int nl2 = c_y2.transport(il2, u2, off2);
+                    const int n1 = cdf_p1.transport(i1, u1, off1);
+                    const int nl2 = cdf_p2.transport(il2, u2, off2);
 
-                    double d0 = aa_m20[n0] - aa_m20[i0];
-                    double d1 = aa_m20[n1] - aa_m20[i1];
-                    double db = d0 + d1;
-                    double dy = aa_m20[nl2] - aa_m20[il2];
+                    const double db = aa_m20[n1] - aa_m20[i1];
+                    const double dy = aa_m20[nl2] - aa_m20[il2];
                     if (!is_safe_mass_shift(db) || !is_safe_mass_shift(dy)) continue;
-                    double cand_dpmz = tgt_pmz[i] + (db + dy) / static_cast<double>(std::max<int32_t>(1, tgt_charge[i]));
+                    const double cand_dpmz = tgt_pmz[i] + (db + dy) / static_cast<double>(std::max<int32_t>(1, tgt_charge[i]));
                     if (cand_dpmz < lib_pmz_lo || cand_dpmz > lib_pmz_hi) continue;
 
                     bool dup_shift = false;
@@ -369,10 +382,9 @@ inline BuiltDecoyLib expand_library_with_decoys(
                     if (!dup_shift) {
                         for (double u : used_dy) if (std::abs(dy - u) < 0.05) { dup_shift = true; break; }
                     }
-                    if (dup_shift && att < 22) continue;
+                    if (dup_shift && att < 24) continue;
 
                     std::string dseq = seq;
-                    dseq[0] = AA20_BY_MASS[n0];
                     dseq[1] = AA20_BY_MASS[n1];
                     dseq[L - 2] = AA20_BY_MASS[nl2];
                     std::string dil = normalize_il(dseq);
@@ -383,30 +395,37 @@ inline BuiltDecoyLib expand_library_with_decoys(
 
                     bool row_ok = true;
                     for (int64_t f = 0; f < nf; ++f) {
-                        double orig_m = tgt_fmz[fo + f];
-                        uint8_t ft = tgt_ftype[fo + f];
-                        int16_t fn = tgt_fnum[fo + f];
-                        uint8_t fz = std::max<uint8_t>(1, tgt_fz[fo + f]);
+                        const double orig_m = tgt_fmz[fo + f];
+                        const uint8_t ft = tgt_ftype[fo + f];
+                        const int16_t fn = tgt_fnum[fo + f];
+                        const uint8_t fz = std::max<uint8_t>(1, tgt_fz[fo + f]);
                         double dm_neutral = 0.0;
                         if (ft == 0 && fn >= 1 && static_cast<size_t>(fn) < L) {
-                            if (bs == 0) dm_neutral += d0;
-                            if (fn >= 2) dm_neutral += d1;
+                            if (fn >= 2) dm_neutral += db;
                             if (static_cast<size_t>(fn) >= L - 1) dm_neutral += dy;
                         } else if (ft == 1 && fn >= 1 && static_cast<size_t>(fn) < L) {
                             if (fn >= 2) dm_neutral += dy;
-                            if (static_cast<size_t>(fn) >= L - 1) dm_neutral += d1;
+                            if (static_cast<size_t>(fn) >= L - 1) dm_neutral += db;
                         } else {
                             best_row[static_cast<size_t>(f)] = ch2_fallback(orig_m, k, f, i, fz, mz_lo, mz_hi);
                             continue;
                         }
                         if (!is_safe_mass_shift(dm_neutral)) { row_ok = false; break; }
-                        double dm = orig_m + dm_neutral / static_cast<double>(fz);
+                        const double dm = orig_m + dm_neutral / static_cast<double>(fz);
                         if (dm < mz_lo || dm > mz_hi) { row_ok = false; break; }
                         best_row[static_cast<size_t>(f)] = dm;
                     }
                     if (row_ok) {
+                        const double d_irt =
+                            ((w_irt[static_cast<size_t>(n1)] - w_irt[static_cast<size_t>(i1)]) +
+                             (w_irt_invL[static_cast<size_t>(n1)] - w_irt_invL[static_cast<size_t>(i1)]) * invL) +
+                            ((w_irt[static_cast<size_t>(nl2)] - w_irt[static_cast<size_t>(il2)]) +
+                             (w_irt_invL[static_cast<size_t>(nl2)] - w_irt_invL[static_cast<size_t>(il2)]) * invL);
                         best_dseq = std::move(dseq);
                         best_dpmz = cand_dpmz;
+                        best_dirt = std::isfinite(tgt_irt[i])
+                            ? std::clamp(tgt_irt[i] + d_irt, lib_irt_lo, lib_irt_hi)
+                            : tgt_irt[i];
                         used_il.push_back(std::move(dil));
                         used_db.push_back(db);
                         used_dy.push_back(dy);
@@ -428,6 +447,7 @@ inline BuiltDecoyLib expand_library_with_decoys(
 
             sl.seqs.push_back(std::move(best_dseq));
             sl.pmz.push_back(best_dpmz);
+            sl.irt.push_back(best_dirt);
             size_t base = static_cast<size_t>(1 + k) * static_cast<size_t>(nf);
             for (int64_t f = 0; f < nf; ++f) sl.fmz[base + static_cast<size_t>(f)] = best_row[static_cast<size_t>(f)];
         }
@@ -463,7 +483,7 @@ inline BuiltDecoyLib expand_library_with_decoys(
         for (int dr = 0; dr <= n_decoys_per_target; ++dr) {
             out.prec_mz.push_back(sl.pmz[static_cast<size_t>(dr)]);
             out.charge.push_back(tgt_charge[i]);
-            out.irt.push_back(tgt_irt[i]);
+            out.irt.push_back(sl.irt[static_cast<size_t>(dr)]);
             out.pair_id.push_back(pid);
             out.decoy_rank.push_back(dr);
             out.orig_tgt_idx.push_back(static_cast<int32_t>(i));

@@ -32,7 +32,7 @@ def _atomic_write_json(path: Path, payload: dict) -> None:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="cupella",
-        description="CUPELLA: zero-tuning, entrapment-calibrated DIA/DDA proteomics engine",
+        description="CUPELLA: zero-tuning, entrapment-audited DIA/DDA proteomics engine",
     )
     ap.add_argument("--version", action="version", version=f"cupella {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -44,7 +44,7 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--mod", action="append", default=None, help="Biological modification (e.g. Oxidation@M, Phospho@STY)")
     sp.add_argument("--design", default=None, help="Optional sample design TSV (must contain run_id column)")
     sp.add_argument("--fdr", type=float, default=0.01, help="Nominal FDR target (default: 0.01)")
-    sp.add_argument("--flr", type=float, default=0.01, help="Nominal PTM FLR target (default: 0.01)")
+    sp.add_argument("--flr", type=float, default=0.01, help="Nominal PTM FLR threshold; sets passes_flr in ptm_sites.tsv (default: 0.01)")
     sp.add_argument("--threads", type=int, default=None, help="CPU thread count")
     sp.add_argument("--out", required=True, help="Output directory")
     sp.add_argument("--h5ad", action="store_true", help="Also write protein_matrix.h5ad AnnData")
