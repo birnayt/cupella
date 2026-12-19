@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "If you use CUPELLA in your research, please cite it as below."
+title: "CUPELLA: Open-Source, Zero-Tuning, Entrapment-Calibrated DIA/DDA Mass-Spectrometry Proteomics"
+version: "0.1.0"
+date-released: "2026-12-19"
+license: Apache-2.0
+authors:
+  - family-names: Tarashansky
+    given-names: Alexander
+    affiliation: OpenEvidence
+repository-code: "https://github.com/openevidence/cupella"
+url: "https://github.com/openevidence/cupella"
+keywords:
+  - proteomics
+  - mass spectrometry
+  - data-independent acquisition
+  - data-dependent acquisition
+  - false discovery rate
+  - phosphorylation site localization
+  - MaxLFQ

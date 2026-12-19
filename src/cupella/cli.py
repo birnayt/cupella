@@ -1,0 +1,76 @@
+"""Command-line interface for CUPELLA (OnCourse atomic writes, Exits 0/2)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+from . import __version__, search
+
+
+def _atomic_write_json(path: Path, payload: dict) -> None:
+    if path.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink: {path}")
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, allow_nan=False)
+            f.write("\n")
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="cupella",
+        description="CUPELLA: zero-tuning, entrapment-calibrated DIA/DDA proteomics engine",
+    )
+    ap.add_argument("--version", action="version", version=f"cupella {__version__}")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sp = sub.add_parser("search", help="Run DDA or DIA search, PTM localization, and MaxLFQ quantification")
+    sp.add_argument("spectra", nargs="+", help="Input .mzML or .mgf file(s)")
+    sp.add_argument("--fasta", default=None, help="Protein database .fasta")
+    sp.add_argument("--library", default=None, help="Optional spectral library .tsv")
+    sp.add_argument("--mod", action="append", default=None, help="Biological modification (e.g. Oxidation@M, Phospho@STY)")
+    sp.add_argument("--design", default=None, help="Optional sample design TSV (must contain run_id column)")
+    sp.add_argument("--fdr", type=float, default=0.01, help="Nominal FDR target (default: 0.01)")
+    sp.add_argument("--flr", type=float, default=0.01, help="Nominal PTM FLR target (default: 0.01)")
+    sp.add_argument("--threads", type=int, default=None, help="CPU thread count")
+    sp.add_argument("--out", required=True, help="Output directory")
+    sp.add_argument("--h5ad", action="store_true", help="Also write protein_matrix.h5ad AnnData")
+
+    args = ap.parse_args(argv)
+    if args.cmd == "search":
+        try:
+            res = search(
+                args.spectra,
+                args.fasta,
+                library=args.library,
+                modifications=args.mod,
+                design=args.design,
+                fdr=args.fdr,
+                flr=args.flr,
+                threads=args.threads,
+            )
+            out_dir = Path(args.out)
+            res.write(out_dir, write_h5ad=args.h5ad)
+            _atomic_write_json(out_dir / "diagnostics.json", res.diagnostics)
+        except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
+            sys.stderr.write(f"cupella error: {exc}\n")
+            return 2
+        return 0
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

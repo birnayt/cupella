@@ -1,0 +1,1158 @@
+{
+  "package": "cupella",
+  "version": "0.1.0",
+  "src_sha256": "142477e52c51bc3783338f200919ce7eee59d2f1d751f0c7aa8edb396c496303",
+  "timestamp_utc": "2026-12-19T06:24:38Z",
+  "hardware": {
+    "cpu_threads_benchmark": 16,
+    "cpu_model": "AMD x86_64 (32 vCPU, hypervisor-masked)",
+    "python": "3.12.3",
+    "openmp_enabled": true,
+    "gpu_used_by_cupella": false,
+    "host_gpu_for_library_prediction_and_alphadia": "NVIDIA H100 80GB HBM3"
+  },
+  "library_manifest_v2": {
+    "ecoli_entrap": {
+      "n_prec": 569145,
+      "T_prec": 202781,
+      "E_prec": 366364,
+      "UNKNOWN_prec": 0,
+      "unk_rows_before": 361701,
+      "unk_rows_after": 0,
+      "r_prec_all": 1.806698,
+      "r_prec_noHY": 1.798724,
+      "r_prec_pyro": 0.536742,
+      "r_pep_all": 1.79492,
+      "E_prec_in_HY": 1617,
+      "E_prec_pyro": 108841
+    },
+    "wrong_species_ecoli": {
+      "n_prec": 207733,
+      "T_prec": 172977,
+      "E_prec": 34756,
+      "UNKNOWN_prec": 0,
+      "unk_rows_before": 124215,
+      "unk_rows_after": 0,
+      "r_prec_all": 0.200928,
+      "r_prec_noHY": null,
+      "r_prec_pyro": 0.200928,
+      "r_pep_all": 0.201974,
+      "E_prec_in_HY": 0,
+      "E_prec_pyro": 34756
+    },
+    "hye_arab_entrap_mc0": {
+      "n_prec": 1287739,
+      "T_prec": 921700,
+      "E_prec": 366039,
+      "UNKNOWN_prec": 0,
+      "unk_rows_before": 925704,
+      "unk_rows_after": 0,
+      "r_prec_all": 0.397135,
+      "r_prec_noHY": null,
+      "r_prec_pyro": 0.032695,
+      "r_pep_all": 0.395572,
+      "E_prec_in_HY": 0,
+      "E_prec_pyro": 30135
+    },
+    "human_arab_entrap_mc0": {
+      "n_prec": 1307164,
+      "T_prec": 827284,
+      "E_prec": 479880,
+      "UNKNOWN_prec": 0,
+      "unk_rows_before": 972007,
+      "unk_rows_after": 0,
+      "r_prec_all": 0.580067,
+      "r_prec_noHY": null,
+      "r_prec_pyro": 0.048118,
+      "r_pep_all": 0.578374,
+      "E_prec_in_HY": 0,
+      "E_prec_pyro": 39807
+    }
+  },
+  "dev_dda": {
+    "yeast_ups1_2fmol_r1": {
+      "wall_s": 5.094,
+      "db_build_s": 0.94,
+      "nan_count": 0,
+      "inf_count": 0,
+      "converged": true,
+      "cap_hit": false,
+      "spectrum_q_1": {
+        "T": 8666,
+        "E": 53,
+        "r": 1.0501,
+        "eFDP_comb": 0.011867,
+        "eFDP_low": 0.006079,
+        "UPS1": 314
+      },
+      "spectrum_q_5": {
+        "T": 9068,
+        "E": 260,
+        "r": 1.0501,
+        "eFDP_comb": 0.054416,
+        "eFDP_low": 0.027873,
+        "UPS1": 328
+      },
+      "peptide_q_1": {
+        "T": 7154,
+        "E": 43,
+        "r": 1.0501,
+        "eFDP_comb": 0.011664,
+        "eFDP_low": 0.005975,
+        "UPS1": 265
+      },
+      "peptide_q_5": {
+        "T": 7472,
+        "E": 218,
+        "r": 1.0501,
+        "eFDP_comb": 0.055345,
+        "eFDP_low": 0.028349,
+        "UPS1": 273
+      },
+      "protein_q_1": {
+        "T": 1583,
+        "E": 12,
+        "r": 1.125593,
+        "eFDP_comb": 0.014208,
+        "eFDP_low": 0.007524,
+        "UPS1": 46
+      },
+      "protein_q_5": {
+        "T": 1661,
+        "E": 61,
+        "r": 1.125593,
+        "eFDP_comb": 0.066895,
+        "eFDP_low": 0.035424,
+        "UPS1": 46
+      },
+      "entrap_decoy_ratio": 1.1015,
+      "psm1_pyrfu_E": 11,
+      "wall_s_8t": 6.607,
+      "bit_identical_8t_vs_16t": true
+    },
+    "pxd002099_3run": {
+      "wall_s": 11.888,
+      "db_build_s": 1.119,
+      "nan_count": 0,
+      "inf_count": 0,
+      "converged": true,
+      "cap_hit": false,
+      "spectrum_q_1": {
+        "T": 23215,
+        "E": 143,
+        "r": 1.0501,
+        "eFDP_comb": 0.011952,
+        "eFDP_low": 0.006122,
+        "UPS1": 2990
+      },
+      "spectrum_q_5": {
+        "T": 24319,
+        "E": 673,
+        "r": 1.0501,
+        "eFDP_comb": 0.052572,
+        "eFDP_low": 0.026929,
+        "UPS1": 3117
+      },
+      "peptide_q_1": {
+        "T": 9187,
+        "E": 64,
+        "r": 1.0501,
+        "eFDP_comb": 0.013506,
+        "eFDP_low": 0.006918,
+        "UPS1": 931
+      },
+      "peptide_q_5": {
+        "T": 9666,
+        "E": 277,
+        "r": 1.0501,
+        "eFDP_comb": 0.054388,
+        "eFDP_low": 0.027859,
+        "UPS1": 951
+      },
+      "protein_q_1": {
+        "T": 1646,
+        "E": 10,
+        "r": 1.125593,
+        "eFDP_comb": 0.011404,
+        "eFDP_low": 0.006039,
+        "UPS1": 48
+      },
+      "protein_q_5": {
+        "T": 1719,
+        "E": 60,
+        "r": 1.125593,
+        "eFDP_comb": 0.06369,
+        "eFDP_low": 0.033727,
+        "UPS1": 48
+      },
+      "entrap_decoy_ratio": 1.0276,
+      "psm1_pyrfu_E": 27,
+      "lfq_yeast": {
+        "n_10_2": 1173,
+        "med_10_2": -0.0104,
+        "iqr_10_2": 0.5529,
+        "n_50_2": 925,
+        "med_50_2": -0.0424,
+        "iqr_50_2": 0.727
+      },
+      "lfq_ups1": {
+        "n_10_2": 46,
+        "med_10_2": 2.2992,
+        "iqr_10_2": 0.5774,
+        "n_50_2": 46,
+        "med_50_2": 4.866,
+        "iqr_50_2": 0.7226
+      }
+    },
+    "wrong_species_nulls": {
+      "arab_pyro_null_for_yeast": {
+        "psm_1pct": 0,
+        "psm_5pct": 0,
+        "prot_1pct": 0
+      },
+      "pyrococcus": {
+        "psm_1pct": 0,
+        "psm_5pct": 0,
+        "prot_1pct": 0
+      },
+      "ecoli_sp": {
+        "psm_1pct": 0,
+        "psm_5pct": 0,
+        "prot_1pct": 0
+      },
+      "synthetic_500_mgf_ups1": {
+        "psm_1pct": 0,
+        "psm_5pct": 0
+      }
+    }
+  },
+  "dev_ptm": {
+    "single_pool_combined": {
+      "raw": {
+        "ambig": 341,
+        "n_correct": 291,
+        "top1_acc": 0.8534,
+        "n_flr1": 231,
+        "n_err1": 6,
+        "emp_flr1": 0.026,
+        "n_flr5": 284,
+        "n_err5": 21,
+        "emp_flr5": 0.0739
+      },
+      "k_match": {
+        "ambig": 322,
+        "n_correct": 291,
+        "top1_acc": 0.9037,
+        "n_flr1": 227,
+        "n_err1": 2,
+        "emp_flr1": 0.0088,
+        "n_flr5": 273,
+        "n_err5": 10,
+        "emp_flr5": 0.0366
+      },
+      "k_mismatch": {
+        "total": 19,
+        "k_lt_gt": 9,
+        "subset_of_gt": 9,
+        "k_gt_gt": 10,
+        "superset_of_gt": 9
+      },
+      "per_pool": {
+        "pool1": {
+          "raw": {
+            "ambig": 116,
+            "n_correct": 94,
+            "top1_acc": 0.8103,
+            "n_flr1": 92,
+            "n_err1": 6,
+            "emp_flr1": 0.0652,
+            "n_flr5": 102,
+            "n_err5": 12,
+            "emp_flr5": 0.1176
+          },
+          "k_match": {
+            "ambig": 107,
+            "n_correct": 94,
+            "top1_acc": 0.8785,
+            "n_flr1": 88,
+            "n_err1": 2,
+            "emp_flr1": 0.0227,
+            "n_flr5": 95,
+            "n_err5": 5,
+            "emp_flr5": 0.0526
+          },
+          "k_mismatch": {
+            "total": 9,
+            "k_lt_gt": 4,
+            "subset_of_gt": 4,
+            "k_gt_gt": 5,
+            "superset_of_gt": 4
+          },
+          "beta": 0.933
+        },
+        "pool2": {
+          "raw": {
+            "ambig": 121,
+            "n_correct": 101,
+            "top1_acc": 0.8347,
+            "n_flr1": 47,
+            "n_err1": 0,
+            "emp_flr1": 0.0,
+            "n_flr5": 81,
+            "n_err5": 3,
+            "emp_flr5": 0.037
+          },
+          "k_match": {
+            "ambig": 112,
+            "n_correct": 101,
+            "top1_acc": 0.9018,
+            "n_flr1": 47,
+            "n_err1": 0,
+            "emp_flr1": 0.0,
+            "n_flr5": 78,
+            "n_err5": 0,
+            "emp_flr5": 0.0
+          },
+          "k_mismatch": {
+            "total": 9,
+            "k_lt_gt": 5,
+            "subset_of_gt": 5,
+            "k_gt_gt": 4,
+            "superset_of_gt": 4
+          },
+          "beta": 0.1861
+        },
+        "pool3": {
+          "raw": {
+            "ambig": 104,
+            "n_correct": 96,
+            "top1_acc": 0.9231,
+            "n_flr1": 92,
+            "n_err1": 0,
+            "emp_flr1": 0.0,
+            "n_flr5": 101,
+            "n_err5": 6,
+            "emp_flr5": 0.0594
+          },
+          "k_match": {
+            "ambig": 103,
+            "n_correct": 96,
+            "top1_acc": 0.932,
+            "n_flr1": 92,
+            "n_err1": 0,
+            "emp_flr1": 0.0,
+            "n_flr5": 100,
+            "n_err5": 5,
+            "emp_flr5": 0.05
+          },
+          "k_mismatch": {
+            "total": 1,
+            "k_lt_gt": 0,
+            "subset_of_gt": 0,
+            "k_gt_gt": 1,
+            "superset_of_gt": 1
+          },
+          "beta": 0.5716
+        }
+      }
+    },
+    "pooled_3run": {
+      "raw": {
+        "ambig": 336,
+        "n_correct": 289,
+        "top1_acc": 0.8601,
+        "n_flr1": 157,
+        "n_err1": 2,
+        "emp_flr1": 0.0127,
+        "n_flr5": 234,
+        "n_err5": 7,
+        "emp_flr5": 0.0299
+      },
+      "k_match": {
+        "ambig": 320,
+        "n_correct": 289,
+        "top1_acc": 0.9031,
+        "n_flr1": 155,
+        "n_err1": 0,
+        "emp_flr1": 0.0,
+        "n_flr5": 227,
+        "n_err5": 0,
+        "emp_flr5": 0.0
+      },
+      "k_mismatch": {
+        "total": 16,
+        "k_lt_gt": 9,
+        "subset_of_gt": 9,
+        "k_gt_gt": 7,
+        "superset_of_gt": 6
+      },
+      "beta": 0.2325
+    }
+  },
+  "dev_dia_ecoli": {
+    "lib_load_s": 7.72,
+    "wall_s": 49.66,
+    "search_s": 15.832,
+    "nan_count": 0,
+    "converged": true,
+    "entrap_decoy_ratio": 1.0289,
+    "precursor_1": {
+      "T": 9621,
+      "E": 159,
+      "r": 1.806698,
+      "eFDP_comb": 0.025256,
+      "eFDP_low": 0.016258,
+      "PY_E": 47,
+      "eFDP_PY": 0.013919,
+      "HY_carryover_E": 34,
+      "nHY_E": 125,
+      "eFDP_nHY": 0.019956
+    },
+    "precursor_5": {
+      "T": 10496,
+      "E": 564,
+      "r": 1.806698,
+      "eFDP_comb": 0.07922,
+      "eFDP_low": 0.050995,
+      "PY_E": 205,
+      "eFDP_PY": 0.054849,
+      "HY_carryover_E": 43,
+      "nHY_E": 521,
+      "eFDP_nHY": 0.073582
+    },
+    "peptide_1": {
+      "T": 8546,
+      "E": 146,
+      "r": 1.79492,
+      "eFDP_comb": 0.026155,
+      "eFDP_low": 0.016797,
+      "PY_E": 42,
+      "eFDP_PY": 0.014002,
+      "HY_carryover_E": 34,
+      "nHY_E": 112,
+      "eFDP_nHY": 0.020128
+    },
+    "peptide_5": {
+      "T": 9334,
+      "E": 519,
+      "r": 1.79492,
+      "eFDP_comb": 0.082021,
+      "eFDP_low": 0.052674,
+      "PY_E": 191,
+      "eFDP_PY": 0.057412,
+      "HY_carryover_E": 42,
+      "nHY_E": 477,
+      "eFDP_nHY": 0.075649
+    },
+    "protein_1": {
+      "T": 1506,
+      "E": 28,
+      "r": 1.121508,
+      "eFDP_comb": 0.034528,
+      "eFDP_low": 0.018253,
+      "PY_E": 4,
+      "eFDP_PY": 0.008466,
+      "HY_carryover_E": 15,
+      "nHY_E": 13,
+      "eFDP_nHY": 0.016189
+    },
+    "protein_5": {
+      "T": 1595,
+      "E": 89,
+      "r": 1.121508,
+      "eFDP_comb": 0.099975,
+      "eFDP_low": 0.05285,
+      "PY_E": 36,
+      "eFDP_PY": 0.070543,
+      "HY_carryover_E": 15,
+      "nHY_E": 74,
+      "eFDP_nHY": 0.083872
+    },
+    "wrong_species_null": {
+      "prec_1pct": 0,
+      "prec_5pct": 7,
+      "prot_1pct": 0
+    },
+    "library_free_analytical": {
+      "wall_s": 44.51,
+      "lib_T_prec": 77468,
+      "lib_E_prec": 128898,
+      "lib_r_prec": 1.663887,
+      "prec_1": {
+        "T": 6531,
+        "E": 58,
+        "r": 1.663887,
+        "eFDP_comb": 0.014093,
+        "eFDP_low": 0.008803
+      },
+      "prec_5": {
+        "T": 7419,
+        "E": 288,
+        "r": 1.663887,
+        "eFDP_comb": 0.059827,
+        "eFDP_low": 0.037369
+      },
+      "prot_1": {
+        "T": 1255,
+        "E": 20,
+        "r": 1.121508,
+        "eFDP_comb": 0.029673,
+        "eFDP_low": 0.015686
+      },
+      "prot_5": {
+        "T": 1360,
+        "E": 62,
+        "r": 1.121508,
+        "eFDP_comb": 0.082477,
+        "eFDP_low": 0.043601
+      }
+    }
+  },
+  "dev_dia_hye4": {
+    "cupella": {
+      "wall_s_16t_cpu": 738.08,
+      "lib_load_s": 21.06,
+      "file_order": "alphabetical (canonical inside cupella.search)",
+      "precursor_1": {
+        "T": 64486,
+        "E": 351,
+        "r": 0.397135,
+        "eFDP_comb": 0.019045,
+        "eFDP_low": 0.005414
+      },
+      "precursor_5": {
+        "T": 76809,
+        "E": 1611,
+        "r": 0.397135,
+        "eFDP_comb": 0.072272,
+        "eFDP_low": 0.020543
+      },
+      "peptide_1": {
+        "T": 58930,
+        "E": 324,
+        "r": 0.395572,
+        "eFDP_comb": 0.019291,
+        "eFDP_low": 0.005468
+      },
+      "protein_1": {
+        "T": 8489,
+        "E": 71,
+        "r": 0.483713,
+        "eFDP_comb": 0.025442,
+        "eFDP_low": 0.008294
+      },
+      "protein_5": {
+        "T": 9218,
+        "E": 280,
+        "r": 0.483713,
+        "eFDP_comb": 0.090425,
+        "eFDP_low": 0.02948
+      },
+      "quant": {
+        "human": {
+          "n": 5335,
+          "expected": 0.0,
+          "norm_med": 0.0,
+          "err": 0.0,
+          "iqr": 0.2651,
+          "mae": 0.2587,
+          "miss_frac": 0.0018
+        },
+        "yeast": {
+          "n": 2432,
+          "expected": 1.0,
+          "norm_med": 0.9897,
+          "err": -0.0103,
+          "iqr": 0.4337,
+          "mae": 0.3867,
+          "miss_frac": 0.0052
+        },
+        "ecoli": {
+          "n": 639,
+          "expected": -2.0,
+          "norm_med": -1.6687,
+          "err": 0.3313,
+          "iqr": 1.3652,
+          "mae": 0.8441,
+          "miss_frac": 0.0047
+        }
+      },
+      "shared_ecoli_n346": {
+        "med": -2.0072,
+        "iqr": 0.5582
+      },
+      "shared_yeast_n1899": {
+        "med": 1.0135,
+        "iqr": 0.3319
+      }
+    },
+    "alphadia_2_8_0": {
+      "wall_s_hdf": 870.2,
+      "precursor_1": {
+        "T": 73038,
+        "E": 217,
+        "r": 0.397135,
+        "eFDP_comb": 0.010421,
+        "eFDP_low": 0.002962
+      },
+      "peptide_1": {
+        "T": 66893,
+        "E": 216,
+        "r": 0.395572,
+        "eFDP_comb": 0.011355,
+        "eFDP_low": 0.003219
+      },
+      "protein_1": {
+        "T": 9356,
+        "E": 79,
+        "r": 0.483713,
+        "eFDP_comb": 0.025683,
+        "eFDP_low": 0.008373
+      },
+      "quant": {
+        "human": {
+          "n": 5511,
+          "expected": 0.0,
+          "norm_med": 0.0,
+          "err": 0.0,
+          "iqr": 0.2011,
+          "mae": 0.2008,
+          "miss_frac": 0.0623
+        },
+        "yeast": {
+          "n": 2054,
+          "expected": 1.0,
+          "norm_med": 1.2059,
+          "err": 0.2059,
+          "iqr": 0.3103,
+          "mae": 0.3193,
+          "miss_frac": 0.1345
+        },
+        "ecoli": {
+          "n": 347,
+          "expected": -2.0,
+          "norm_med": -2.3281,
+          "err": -0.3281,
+          "iqr": 0.4068,
+          "mae": 0.4991,
+          "miss_frac": 0.2258
+        }
+      },
+      "shared_ecoli_n346": {
+        "med": -2.3081,
+        "iqr": 0.4149
+      },
+      "shared_yeast_n1899": {
+        "med": 1.2102,
+        "iqr": 0.3074
+      }
+    }
+  },
+  "incumbents": {
+    "sage_0_14_6_2fmol_itms": {
+      "wall_s_16t": 21.0,
+      "config": "manual ITMS \u00b10.5 Da, \u00b120 ppm",
+      "psm_1": {
+        "T": 7179,
+        "E": 29,
+        "r": 1.0501,
+        "eFDP_comb": 0.007855,
+        "eFDP_low": 0.004023
+      },
+      "pep_1": {
+        "T": 6111,
+        "E": 24,
+        "r": 1.0501,
+        "eFDP_comb": 0.007637,
+        "eFDP_low": 0.003912
+      },
+      "prot_1": {
+        "T": 1526,
+        "E": 5,
+        "r": 1.125593,
+        "eFDP_comb": 0.006167,
+        "eFDP_low": 0.003266
+      },
+      "psm_5": {
+        "T": 7961,
+        "E": 247,
+        "r": 1.0501,
+        "eFDP_comb": 0.058749,
+        "eFDP_low": 0.030093
+      },
+      "wrong_species_null_psm1": 0
+    },
+    "sage_0_14_6_2fmol_ftms_default": {
+      "config": "default FTMS \u00b120 ppm (no auto-detect)",
+      "psm_1": {
+        "T": 452,
+        "E": 5,
+        "r": 1.0501,
+        "eFDP_comb": 0.02136,
+        "eFDP_low": 0.010941
+      }
+    },
+    "sage_0_14_6_3run_itms": {
+      "wall_s_16t": 40.22,
+      "psm_1": {
+        "T": 19151,
+        "E": 104,
+        "r": 1.0501,
+        "eFDP_comb": 0.010545,
+        "eFDP_low": 0.005401
+      },
+      "pep_1": {
+        "T": 7998,
+        "E": 47,
+        "r": 1.0501,
+        "eFDP_comb": 0.011406,
+        "eFDP_low": 0.005842
+      },
+      "prot_1": {
+        "T": 1573,
+        "E": 8,
+        "r": 1.125593,
+        "eFDP_comb": 0.009556,
+        "eFDP_low": 0.00506
+      }
+    },
+    "comet_2026_03_percolator_3_09_1_2fmol": {
+      "wall_s_16t": 11.38,
+      "config": "manual ITMS bin 1.0005, offset 0.4",
+      "psm_1": {
+        "T": 7120,
+        "E": 42,
+        "r": 1.0501,
+        "eFDP_comb": 0.011449,
+        "eFDP_low": 0.005864
+      },
+      "pep_1": {
+        "T": 6018,
+        "E": 35,
+        "r": 1.0501,
+        "eFDP_comb": 0.011289,
+        "eFDP_low": 0.005782
+      }
+    },
+    "alphadia_2_8_0_ecoli_unk0": {
+      "wall_s_hdf": 196.37,
+      "mzml_timeout_s": 1200,
+      "precursor_1": {
+        "T": 10016,
+        "E": 61,
+        "r": 1.806698,
+        "eFDP_comb": 0.009404,
+        "eFDP_low": 0.006053,
+        "HY_carryover_E": 26,
+        "nHY_E": 35,
+        "eFDP_nHY": 0.0054,
+        "PY_E": 8,
+        "eFDP_PY": 0.0023
+      },
+      "peptide_1": {
+        "T": 8883,
+        "E": 61,
+        "r": 1.79492,
+        "eFDP_comb": 0.01062,
+        "eFDP_low": 0.00682,
+        "HY_carryover_E": 26,
+        "nHY_E": 35
+      },
+      "protein_1": {
+        "T": 1502,
+        "E": 40,
+        "r": 1.121508,
+        "eFDP_comb": 0.04907,
+        "eFDP_low": 0.02594,
+        "HY_carryover_E": 17,
+        "nHY_E": 23,
+        "eFDP_nHY": 0.0285,
+        "PY_E": 5,
+        "eFDP_PY": 0.0106
+      },
+      "wrong_species_null_status": "exited nonzero TOO_FEW_PROTEINS (15 raw PSMs)"
+    }
+  },
+  "blind_holdout": {
+    "dda_yeast_ups1_25fmol_cupella": {
+      "wall_s": 4.228,
+      "db_build_s": 1.041,
+      "nan_count": 0,
+      "inf_count": 0,
+      "converged": true,
+      "cap_hit": false,
+      "spectrum_q_1": {
+        "T": 6944,
+        "E": 36,
+        "r": 1.0501,
+        "eFDP_comb": 0.010069,
+        "eFDP_low": 0.005158,
+        "UPS1": 1467
+      },
+      "spectrum_q_5": {
+        "T": 7289,
+        "E": 209,
+        "r": 1.0501,
+        "eFDP_comb": 0.054418,
+        "eFDP_low": 0.027874,
+        "UPS1": 1516
+      },
+      "peptide_q_1": {
+        "T": 5298,
+        "E": 30,
+        "r": 1.0501,
+        "eFDP_comb": 0.010993,
+        "eFDP_low": 0.005631,
+        "UPS1": 841
+      },
+      "peptide_q_5": {
+        "T": 5533,
+        "E": 169,
+        "r": 1.0501,
+        "eFDP_comb": 0.057863,
+        "eFDP_low": 0.029639,
+        "UPS1": 859
+      },
+      "protein_q_1": {
+        "T": 1070,
+        "E": 8,
+        "r": 1.125593,
+        "eFDP_comb": 0.014014,
+        "eFDP_low": 0.007421,
+        "UPS1": 48
+      },
+      "protein_q_5": {
+        "T": 1131,
+        "E": 29,
+        "r": 1.125593,
+        "eFDP_comb": 0.047211,
+        "eFDP_low": 0.025,
+        "UPS1": 48
+      },
+      "entrap_decoy_ratio": 1.0116,
+      "psm1_pyrfu_E": 4
+    },
+    "dda_4run_dilution_with_blind_25fmol": {
+      "10_vs_2": {
+        "expected_log2": 2.3219,
+        "ups1_n": 46,
+        "ups1_med": 2.2908,
+        "ups1_iqr": 0.5494,
+        "yeast_n": 1172,
+        "yeast_med": -0.0141,
+        "yeast_iqr": 0.5408
+      },
+      "25_vs_2": {
+        "expected_log2": 3.6439,
+        "ups1_n": 46,
+        "ups1_med": 3.9679,
+        "ups1_iqr": 0.6678,
+        "yeast_n": 1025,
+        "yeast_med": -0.015,
+        "yeast_iqr": 0.5464
+      },
+      "50_vs_2": {
+        "expected_log2": 4.6439,
+        "ups1_n": 46,
+        "ups1_med": 4.9213,
+        "ups1_iqr": 0.6869,
+        "yeast_n": 925,
+        "yeast_med": -0.0453,
+        "yeast_iqr": 0.7235
+      }
+    },
+    "dda_yeast_ups1_25fmol_sage": {
+      "wall_s_16t": 22.07,
+      "psm_1": {
+        "T": 5659,
+        "E": 54,
+        "r": 1.0501,
+        "eFDP_comb": 0.018453,
+        "eFDP_low": 0.009452
+      },
+      "pep_1": {
+        "T": 4614,
+        "E": 51,
+        "r": 1.0501,
+        "eFDP_comb": 0.021343,
+        "eFDP_low": 0.010932
+      },
+      "prot_1": {
+        "T": 1051,
+        "E": 10,
+        "r": 1.125593,
+        "eFDP_comb": 0.017798,
+        "eFDP_low": 0.009425
+      }
+    },
+    "ptm_pools45": {
+      "single_pool_combined": {
+        "raw": {
+          "ambig": 328,
+          "n_correct": 243,
+          "top1_acc": 0.7409,
+          "n_flr1": 146,
+          "n_err1": 16,
+          "emp_flr1": 0.1096,
+          "n_flr5": 204,
+          "n_err5": 31,
+          "emp_flr5": 0.152
+        },
+        "k_match": {
+          "ambig": 283,
+          "n_correct": 243,
+          "top1_acc": 0.8587,
+          "n_flr1": 133,
+          "n_err1": 3,
+          "emp_flr1": 0.0226,
+          "n_flr5": 180,
+          "n_err5": 7,
+          "emp_flr5": 0.0389
+        },
+        "k_mismatch": {
+          "total": 45,
+          "k_lt_gt": 18,
+          "subset_of_gt": 14,
+          "k_gt_gt": 27,
+          "superset_of_gt": 22
+        },
+        "per_pool": {
+          "pool4": {
+            "raw": {
+              "ambig": 150,
+              "n_correct": 107,
+              "top1_acc": 0.7133,
+              "n_flr1": 83,
+              "n_err1": 11,
+              "emp_flr1": 0.1325,
+              "n_flr5": 111,
+              "n_err5": 22,
+              "emp_flr5": 0.1982
+            },
+            "k_match": {
+              "ambig": 125,
+              "n_correct": 107,
+              "top1_acc": 0.856,
+              "n_flr1": 74,
+              "n_err1": 2,
+              "emp_flr1": 0.027,
+              "n_flr5": 95,
+              "n_err5": 6,
+              "emp_flr5": 0.0632
+            },
+            "k_mismatch": {
+              "total": 25,
+              "k_lt_gt": 10,
+              "subset_of_gt": 6,
+              "k_gt_gt": 15,
+              "superset_of_gt": 11
+            },
+            "beta": 0.6522
+          },
+          "pool5": {
+            "raw": {
+              "ambig": 178,
+              "n_correct": 136,
+              "top1_acc": 0.764,
+              "n_flr1": 63,
+              "n_err1": 5,
+              "emp_flr1": 0.0794,
+              "n_flr5": 93,
+              "n_err5": 9,
+              "emp_flr5": 0.0968
+            },
+            "k_match": {
+              "ambig": 158,
+              "n_correct": 136,
+              "top1_acc": 0.8608,
+              "n_flr1": 59,
+              "n_err1": 1,
+              "emp_flr1": 0.0169,
+              "n_flr5": 85,
+              "n_err5": 1,
+              "emp_flr5": 0.0118
+            },
+            "k_mismatch": {
+              "total": 20,
+              "k_lt_gt": 8,
+              "subset_of_gt": 8,
+              "k_gt_gt": 12,
+              "superset_of_gt": 11
+            },
+            "beta": 0.22
+          }
+        }
+      },
+      "pooled_2run": {
+        "raw": {
+          "ambig": 332,
+          "n_correct": 248,
+          "top1_acc": 0.747,
+          "n_flr1": 144,
+          "n_err1": 13,
+          "emp_flr1": 0.0903,
+          "n_flr5": 194,
+          "n_err5": 24,
+          "emp_flr5": 0.1237
+        },
+        "k_match": {
+          "ambig": 288,
+          "n_correct": 248,
+          "top1_acc": 0.8611,
+          "n_flr1": 133,
+          "n_err1": 2,
+          "emp_flr1": 0.015,
+          "n_flr5": 174,
+          "n_err5": 4,
+          "emp_flr5": 0.023
+        },
+        "k_mismatch": {
+          "total": 44,
+          "k_lt_gt": 17,
+          "subset_of_gt": 13,
+          "k_gt_gt": 27,
+          "superset_of_gt": 21
+        },
+        "beta": 0.3207
+      }
+    },
+    "dia_hela_0_5h": {
+      "lib_load_s": 18.24,
+      "wall_s_16t_cpu": 295.95,
+      "cal": {
+        "n_windows": 35,
+        "n_anchors": 0,
+        "ms2_shift_ppm": 0.0,
+        "ms2_sigma_ppm": 6.0,
+        "ms2_tol_ppm": 20.0,
+        "ms1_shift_ppm": 0.0,
+        "ms1_tol_ppm": 15.0,
+        "sigma_scans": 2.5,
+        "rt_sigma_min": 22.0011,
+        "rt_ridge_used": false,
+        "rt_model_valid": false,
+        "wall_s": 136.168
+      },
+      "precursor_1": {
+        "T": 21007,
+        "E": 118,
+        "r": 0.580067,
+        "eFDP_comb": 0.015215,
+        "eFDP_low": 0.005586
+      },
+      "precursor_5": {
+        "T": 26069,
+        "E": 641,
+        "r": 0.580067,
+        "eFDP_comb": 0.06537,
+        "eFDP_low": 0.023999
+      },
+      "peptide_1": {
+        "T": 19128,
+        "E": 109,
+        "r": 0.578374,
+        "eFDP_comb": 0.015463,
+        "eFDP_low": 0.005666
+      },
+      "peptide_5": {
+        "T": 23772,
+        "E": 586,
+        "r": 0.578374,
+        "eFDP_comb": 0.065653,
+        "eFDP_low": 0.024058
+      },
+      "protein_1": {
+        "T": 3511,
+        "E": 46,
+        "r": 0.758891,
+        "eFDP_comb": 0.029973,
+        "eFDP_low": 0.012932
+      },
+      "protein_5": {
+        "T": 3910,
+        "E": 144,
+        "r": 0.758891,
+        "eFDP_comb": 0.082326,
+        "eFDP_low": 0.03552
+      }
+    },
+    "dia_hye_gamma": {
+      "lib_load_s": 17.43,
+      "wall_s_16t_cpu": 426.91,
+      "precursor_1": {
+        "T": 65476,
+        "E": 337,
+        "r": 0.397135,
+        "eFDP_comb": 0.018014,
+        "eFDP_low": 0.005121
+      },
+      "precursor_5": {
+        "T": 77901,
+        "E": 1759,
+        "r": 0.397135,
+        "eFDP_comb": 0.077683,
+        "eFDP_low": 0.022081
+      },
+      "peptide_1": {
+        "T": 59665,
+        "E": 310,
+        "r": 0.395572,
+        "eFDP_comb": 0.018236,
+        "eFDP_low": 0.005169
+      },
+      "peptide_5": {
+        "T": 70902,
+        "E": 1620,
+        "r": 0.395572,
+        "eFDP_comb": 0.078808,
+        "eFDP_low": 0.022338
+      },
+      "protein_1": {
+        "T": 8394,
+        "E": 66,
+        "r": 0.483713,
+        "eFDP_comb": 0.02393,
+        "eFDP_low": 0.007801
+      },
+      "protein_5": {
+        "T": 9257,
+        "E": 299,
+        "r": 0.483713,
+        "eFDP_comb": 0.095975,
+        "eFDP_low": 0.031289
+      },
+      "quant": {
+        "human": {
+          "n": 5297,
+          "expected": 0.0,
+          "norm_med": 0.0,
+          "err": 0.0,
+          "iqr": 0.168
+        },
+        "yeast": {
+          "n": 2383,
+          "expected": 1.0,
+          "norm_med": 1.0202,
+          "err": 0.0202,
+          "iqr": 0.2832
+        },
+        "ecoli": {
+          "n": 633,
+          "expected": -2.0,
+          "norm_med": -1.7428,
+          "err": 0.2572,
+          "iqr": 1.3402
+        }
+      }
+    }
+  },
+  "src_sha256_recipe": "SHA-256 over sorted src/**/*.{py,hpp,cpp,h,c} concatenating relative_posix_path + NUL + raw_bytes",
+  "initial_uncalibrated_reference": {
+    "dda_2fmol_psm1_T": 5694,
+    "ptm_dev_kmatch_or_raw_n_flr1": 7,
+    "ptm_dev_n_flr5": 25,
+    "syn_null_500mgf_fp1": 0,
+    "dia_ecoli_prec1_T": 8348,
+    "dia_ecoli_prot1_T": 1321
+  }
+}

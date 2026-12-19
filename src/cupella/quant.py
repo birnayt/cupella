@@ -1,0 +1,260 @@
+"""Interference-robust MaxLFQ protein quantification and AnnData export."""
+
+from __future__ import annotations
+
+from collections import deque
+import warnings
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+
+def maxlfq_rollup(log2_mat: np.ndarray) -> np.ndarray:
+    """Exact MaxLFQ pairwise median log2-ratio least squares (Cox et al. MCP 2014).
+
+    Parameters
+    ----------
+    log2_mat : (n_features, n_runs) float64 array
+        Log2 precursor/peptide intensities; missing entries are NaN.
+
+    Returns
+    -------
+    prof : (n_runs,) float64 array
+        Estimated log2 protein abundance per run (NaN for runs with zero observed features).
+        Each connected component is pinned to preserve the median/total raw intensity scale.
+    """
+    M = np.asarray(log2_mat, dtype=np.float64)
+    if M.ndim != 2 or M.shape[1] == 0:
+        return np.array([], dtype=np.float64)
+    n_feat, n_runs = M.shape
+    prof = np.full(n_runs, np.nan, dtype=np.float64)
+    if n_feat == 0:
+        return prof
+
+    obs = np.isfinite(M)
+    has_any = obs.any(axis=0)
+    if not has_any.any():
+        return prof
+
+    # Build weighted pairwise graph of median log2 ratios r_ij = median_f(M[f, i] - M[f, j])
+    adj: list[list[tuple[int, float, float]]] = [[] for _ in range(n_runs)]
+    for i in range(n_runs):
+        if not has_any[i]:
+            continue
+        for j in range(i + 1, n_runs):
+            if not has_any[j]:
+                continue
+            both = obs[:, i] & obs[:, j]
+            cnt = int(both.sum())
+            if cnt == 0:
+                continue
+            diffs = M[both, i] - M[both, j]
+            r_ij = float(np.median(diffs))
+            # Weight by sqrt(cnt) so abundant overlap dominates cleanly without ignoring singletons
+            w_ij = float(np.sqrt(cnt))
+            adj[i].append((j, r_ij, w_ij))
+            adj[j].append((i, -r_ij, w_ij))
+
+    # Solve per connected component: min sum w_ij (x_i - x_j - r_ij)^2 with sum(x) pinned
+    visited = np.zeros(n_runs, dtype=bool)
+    for start in range(n_runs):
+        if visited[start] or not has_any[start]:
+            continue
+        comp = []
+        q = deque([start])
+        visited[start] = True
+        while q:
+            u = q.popleft()
+            comp.append(u)
+            for v, _, _ in adj[u]:
+                if not visited[v]:
+                    visited[v] = True
+                    q.append(v)
+        comp.sort()
+        k = len(comp)
+        if k == 1:
+            u = comp[0]
+            prof[u] = float(np.log2(np.nansum(np.power(2.0, M[obs[:, u], u]))))
+            continue
+        pos = {u: idx for idx, u in enumerate(comp)}
+        L = np.zeros((k + 1, k), dtype=np.float64)
+        rhs = np.zeros(k + 1, dtype=np.float64)
+        for u in comp:
+            iu = pos[u]
+            for v, r_uv, w_uv in adj[u]:
+                if v <= u:
+                    continue
+                iv = pos[v]
+                L[iu, iu] += w_uv
+                L[iv, iv] += w_uv
+                L[iu, iv] -= w_uv
+                L[iv, iu] -= w_uv
+                rhs[iu] += w_uv * r_uv
+                rhs[iv] -= w_uv * r_uv
+        # Pin mean(x) = 0 cleanly via extra soft/exact constraint row
+        L[k, :] = 1.0
+        rhs[k] = 0.0
+        x, _, _, _ = np.linalg.lstsq(L, rhs, rcond=None)
+        # Preserve total raw intensity sum across runs in the component
+        total_raw = sum(float(np.nansum(np.power(2.0, M[obs[:, u], u]))) for u in comp)
+        raw_rel = np.sum(np.power(2.0, x))
+        shift = float(np.log2(max(1e-12, total_raw) / max(1e-12, raw_rel)))
+        for idx, u in enumerate(comp):
+            prof[u] = float(x[idx] + shift)
+    return prof
+
+
+def interference_weighted_precursor_quant(
+    frag_areas: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Cross-run interference-robust precursor abundance from fragment-ion area matrix.
+
+    Parameters
+    ----------
+    frag_areas : (n_runs, n_frags) float64 array (0 = missing/absent)
+
+    Returns
+    -------
+    prec_int : (n_runs,) float64 precursor intensity (NaN where absent)
+    interf_score : (n_runs,) float64 median excess residual (0 = clean)
+    """
+    F = np.asarray(frag_areas, dtype=np.float64)
+    n_runs, n_frags = F.shape
+    prec_int = np.full(n_runs, np.nan, dtype=np.float64)
+    interf = np.zeros(n_runs, dtype=np.float64)
+    if n_runs == 0 or n_frags == 0:
+        return prec_int, interf
+    with np.errstate(divide="ignore", invalid="ignore"):
+        L = np.where(F > 0.0, np.log2(F), np.nan)
+    if n_runs == 1:
+        s = float(np.sum(F[0, F[0] > 0.0]))
+        if s > 0.0:
+            prec_int[0] = s
+        return prec_int, interf
+
+    # Estimate consensus relative fragment offsets via median polish (2 passes)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', RuntimeWarning)
+        col_med = np.nanmedian(L, axis=0)
+        col_med = np.where(np.isfinite(col_med), col_med, np.nan)
+        R = L - col_med[None, :]
+        row_med = np.nanmedian(R, axis=1)
+    resid = R - row_med[:, None]
+    # Interference inflates a single fragment in a single run (positive residual >> 0)
+    abs_res = np.abs(resid)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', RuntimeWarning)
+        mad = float(np.nanmedian(abs_res))
+    scale = max(0.25, 1.4826 * mad) if np.isfinite(mad) else 0.5
+    # Huber/Cauchy continuous weight (stronger down-weighting on positive interference spikes)
+    z = resid / scale
+    w = np.where(np.isfinite(z), np.where(z > 0.0, 1.0 / (1.0 + z * z), 1.0 / (1.0 + 0.25 * z * z)), 0.0)
+    for r in range(n_runs):
+        valid = np.isfinite(L[r]) & (w[r] > 0.0)
+        if not valid.any():
+            continue
+        wr = w[r, valid]
+        # Weighted geometric-ratio-consistent log2 intensity, rescaled to total clean fragment sum
+        est_shift = float(np.sum(wr * (L[r, valid] - col_med[valid])) / np.sum(wr))
+        clean_sum_ref = float(np.sum(np.power(2.0, col_med[valid])))
+        prec_int[r] = float(clean_sum_ref * (2.0 ** est_shift))
+        interf[r] = float(np.median(np.maximum(0.0, resid[r, valid])))
+    return prec_int, interf
+
+
+def delayed_normalize_runs(prot_log2: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, float]]:
+    """Pairwise median-ratio least-squares cross-run normalization (Cox et al. MCP 2014).
+
+    Avoids singleton-zero and missing-subset bias when run completeness differs across conditions.
+    """
+    if prot_log2.empty or prot_log2.shape[1] <= 1:
+        return prot_log2.copy(), {c: 0.0 for c in prot_log2.columns}
+    M = prot_log2.to_numpy(dtype=np.float64)
+    n_runs = M.shape[1]
+    obs = np.isfinite(M)
+    adj: list[list[tuple[int, float, float]]] = [[] for _ in range(n_runs)]
+    for i in range(n_runs):
+        for j in range(i + 1, n_runs):
+            both = obs[:, i] & obs[:, j]
+            cnt = int(both.sum())
+            if cnt == 0:
+                continue
+            r_ij = float(np.median(M[both, i] - M[both, j]))
+            w_ij = float(np.sqrt(cnt))
+            adj[i].append((j, r_ij, w_ij))
+            adj[j].append((i, -r_ij, w_ij))
+    shifts = np.zeros(n_runs, dtype=np.float64)
+    visited = np.zeros(n_runs, dtype=bool)
+    for start in range(n_runs):
+        if visited[start] or not adj[start]:
+            continue
+        comp = []
+        q = deque([start])
+        visited[start] = True
+        while q:
+            u = q.popleft()
+            comp.append(u)
+            for v, _, _ in adj[u]:
+                if not visited[v]:
+                    visited[v] = True
+                    q.append(v)
+        comp.sort()
+        k = len(comp)
+        pos = {u: idx for idx, u in enumerate(comp)}
+        L = np.zeros((k + 1, k), dtype=np.float64)
+        rhs = np.zeros(k + 1, dtype=np.float64)
+        for u in comp:
+            iu = pos[u]
+            for v, r_uv, w_uv in adj[u]:
+                if v <= u:
+                    continue
+                iv = pos[v]
+                L[iu, iu] += w_uv
+                L[iv, iv] += w_uv
+                L[iu, iv] -= w_uv
+                L[iv, iu] -= w_uv
+                rhs[iu] += w_uv * r_uv
+                rhs[iv] -= w_uv * r_uv
+        L[k, :] = 1.0
+        rhs[k] = 0.0
+        x, _, _, _ = np.linalg.lstsq(L, rhs, rcond=None)
+        x -= float(np.median(x))
+        for idx, u in enumerate(comp):
+            shifts[u] = float(x[idx])
+    out = pd.DataFrame(M - shifts[None, :], index=prot_log2.index, columns=prot_log2.columns)
+    return out, {c: float(s) for c, s in zip(prot_log2.columns, shifts.tolist())}
+
+
+def build_anndata(
+    prot_log2: pd.DataFrame,
+    prot_counts: pd.DataFrame,
+    prot_var: pd.DataFrame,
+    run_obs: pd.DataFrame,
+) -> Any:
+    """Construct an AnnData (runs x protein_groups) compatible with Isocline and Ventris."""
+    import anndata as ad
+
+    # Align indices: obs = runs, var = protein_groups
+    runs = list(prot_log2.columns)
+    prots = list(prot_log2.index)
+    X_log2 = prot_log2.T.to_numpy(dtype=np.float32)
+    with np.errstate(over="ignore", invalid="ignore"):
+        X_raw = np.where(np.isfinite(X_log2), np.power(2.0, X_log2), 0.0).astype(np.float32)
+    X_cnt = prot_counts.reindex(index=prots, columns=runs).fillna(0).T.to_numpy(dtype=np.int32)
+    X_det = np.isfinite(X_log2).astype(np.uint8)
+    obs = run_obs.reindex(runs).copy()
+    obs.index = obs.index.astype(str)
+    var = prot_var.reindex(prots).copy()
+    var.index = var.index.astype(str)
+    adata = ad.AnnData(
+        X=X_log2,
+        obs=obs,
+        var=var,
+        layers={
+            "raw_intensity": X_raw,
+            "precursor_count": X_cnt,
+            "is_detected": X_det,
+        },
+    )
+    return adata
