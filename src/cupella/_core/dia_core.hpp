@@ -2933,6 +2933,8 @@ inline std::vector<double> compute_pair_rt_features(
 // Each (run, strip) bucket is completely independent, so parallelizing across buckets is
 // 100% deterministic (1t == Nt bit-identical). Paired target & decoys share pair_id and
 // never claim each other's fragments.
+// Non-finite, non-positive, and bucket-overflowing fragment m/z values are skipped
+// rather than inserted into the 0.01 Da hash map or counted as unclaimed.
 inline std::vector<double> compete_dia_fragments_cpp(
     const double* scores,
     const int32_t* prec_idx,
@@ -3016,7 +3018,14 @@ inline std::vector<double> compete_dia_fragments_cpp(
         const int ri = run_idx[b_items[static_cast<size_t>(lo)]];
         const double tol_ppm = run_ms2_tol_ppm[ri];
         const double rt_tol = run_rt_tol_min[ri];
-        std::unordered_map<int, std::vector<Claim>> claimed;
+        // 0.01 Da buckets; cap scaled m/z at min(2^(digits-1), INT64_MAX/4) so
+        // std::llround retains exact integer resolution in double and mb +/- r_b
+        // cannot overflow int64_t.
+        constexpr double MZ_BUCKET_SCALE = 100.0;
+        constexpr double MAX_BUCKET_KEY = std::min(
+            static_cast<double>(int64_t{1} << (std::numeric_limits<double>::digits - 1)),
+            static_cast<double>(std::numeric_limits<int64_t>::max() / 4));
+        std::unordered_map<int64_t, std::vector<Claim>> claimed;
         claimed.reserve(static_cast<size_t>(std::min<int64_t>((hi - lo) * 2, 65536)));
         double obs_mzs[32];
         for (int64_t pos = lo; pos < hi; ++pos) {
@@ -3033,18 +3042,33 @@ inline std::vector<double> compete_dia_fragments_cpp(
             for (int k = 0; k < nf; ++k) {
                 if (fa_row[k] <= 0.0) continue;
                 const double fm = fmz_lib[fo + k];
+                if (fm <= 0.0 || !(fm * MZ_BUCKET_SCALE <= MAX_BUCKET_KEY)) continue;
                 const double tol = std::max(0.0015, fm * tol_ppm * 1e-6);
                 obs_mzs[n_obs++] = fm;
                 bool is_cl = false;
                 if (!claimed.empty()) {
-                    const int mb = static_cast<int>(std::llround(fm * 100.0));
-                    for (int bb = mb - 1; bb <= mb + 1 && !is_cl; ++bb) {
-                        auto it = claimed.find(bb);
-                        if (it == claimed.end()) continue;
-                        for (const Claim& cl : it->second) {
-                            if (cl.pid != pid_i && std::abs(cl.rt - rt_i) <= rt_tol && std::abs(cl.mz - fm) <= tol) {
-                                is_cl = true;
-                                break;
+                    const int64_t mb = static_cast<int64_t>(std::llround(fm * MZ_BUCKET_SCALE));
+                    const double span_bins = std::ceil(tol * MZ_BUCKET_SCALE) + 1.0;
+                    if (span_bins * 2.0 + 1.0 > static_cast<double>(claimed.size())) {
+                        for (const auto& kv : claimed) {
+                            for (const Claim& cl : kv.second) {
+                                if (cl.pid != pid_i && std::abs(cl.rt - rt_i) <= rt_tol && std::abs(cl.mz - fm) <= tol) {
+                                    is_cl = true;
+                                    break;
+                                }
+                            }
+                            if (is_cl) break;
+                        }
+                    } else {
+                        const int64_t r_b = static_cast<int64_t>(span_bins);
+                        for (int64_t bb = mb - r_b; bb <= mb + r_b && !is_cl; ++bb) {
+                            auto it = claimed.find(bb);
+                            if (it == claimed.end()) continue;
+                            for (const Claim& cl : it->second) {
+                                if (cl.pid != pid_i && std::abs(cl.rt - rt_i) <= rt_tol && std::abs(cl.mz - fm) <= tol) {
+                                    is_cl = true;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -3056,7 +3080,7 @@ inline std::vector<double> compete_dia_fragments_cpp(
             } else if (n_obs > 0) {
                 for (int k = 0; k < n_obs; ++k) {
                     const double fm = obs_mzs[k];
-                    const int mb = static_cast<int>(std::llround(fm * 100.0));
+                    const int64_t mb = static_cast<int64_t>(std::llround(fm * MZ_BUCKET_SCALE));
                     claimed[mb].push_back(Claim{rt_i, fm, pid_i});
                 }
             }
