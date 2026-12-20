@@ -100,6 +100,17 @@ inline int64_t find_best_peak(
 // O(1) cell-indexed peak lookup (1.0 Da cells over [0, IDX_SZ))
 constexpr int DDA_IDX_SZ = 4096;
 
+inline int clamp_bin(double val, int n_bins) noexcept {
+    const double hi = static_cast<double>(n_bins - 1);
+    const double clamped = (val > 0.0) ? ((val < hi) ? val : hi) : 0.0;
+    return static_cast<int>(clamped);
+}
+
+inline int in_range_bin(double val, int n_bins) noexcept {
+    if (!(val >= 0.0) || val >= static_cast<double>(n_bins)) return -1;
+    return static_cast<int>(val);
+}
+
 inline int find_best_indexed(
     const double* mz,
     const float* val,
@@ -107,14 +118,11 @@ inline int find_best_indexed(
     double target_mz,
     double tol_da
 ) {
-    double left_mz = target_mz - tol_da;
-    double right_mz = target_mz + tol_da;
-    int c_lo = static_cast<int>(left_mz);
-    int c_hi = static_cast<int>(right_mz);
-    if (c_lo < 0) c_lo = 0;
-    if (c_lo >= DDA_IDX_SZ) return -1;
-    if (c_hi >= DDA_IDX_SZ) c_hi = DDA_IDX_SZ - 1;
-    if (c_hi < 0) return -1;
+    const double left_mz = target_mz - tol_da;
+    const double right_mz = target_mz + tol_da;
+    if (!(right_mz >= 0.0 && left_mz < static_cast<double>(DDA_IDX_SZ))) [[unlikely]] return -1;
+    const int c_lo = (left_mz > 0.0) ? static_cast<int>(left_mz) : 0;
+    const int c_hi = (right_mz < static_cast<double>(DDA_IDX_SZ)) ? static_cast<int>(right_mz) : (DDA_IDX_SZ - 1);
     int i_lo = cell_off[c_lo];
     int i_hi = cell_off[c_hi + 1];
     int best = -1;
@@ -604,9 +612,7 @@ inline std::vector<PsmHit> search_dda(
             cln_y.resize(static_cast<size_t>(n_cln));
             for (int i = 0; i < n_cln; ++i) {
                 double sq = std::sqrt(static_cast<double>(cln_int[static_cast<size_t>(i)]));
-                int b = static_cast<int>(cln_mz[static_cast<size_t>(i)] / BIN_W);
-                if (b < 0) b = 0;
-                if (b >= N_BINS) b = N_BINS - 1;
+                int b = detail::clamp_bin(cln_mz[static_cast<size_t>(i)] / BIN_W, N_BINS);
                 if (sq > bin_max_sq[b]) bin_max_sq[b] = sq;
                 bin_pks[b].push_back(i);
             }
@@ -614,15 +620,11 @@ inline std::vector<PsmHit> search_dda(
             std::fill(std::begin(pref_y), std::end(pref_y), 0.0);
             std::fill(std::begin(pref_y2), std::end(pref_y2), 0.0);
             for (int i = 0; i < n_cln; ++i) {
-                int b = static_cast<int>(cln_mz[static_cast<size_t>(i)] / BIN_W);
-                if (b < 0) b = 0;
-                if (b >= N_BINS) b = N_BINS - 1;
+                int b = detail::clamp_bin(cln_mz[static_cast<size_t>(i)] / BIN_W, N_BINS);
                 double denom = std::max(bin_max_sq[b], sq_floor);
                 double yv = std::sqrt(static_cast<double>(cln_int[static_cast<size_t>(i)])) / denom;
                 cln_y[static_cast<size_t>(i)] = static_cast<float>(yv);
-                int c = static_cast<int>(cln_mz[static_cast<size_t>(i)]);
-                if (c < 0) c = 0;
-                if (c >= detail::DDA_IDX_SZ) c = detail::DDA_IDX_SZ - 1;
+                int c = detail::clamp_bin(cln_mz[static_cast<size_t>(i)], detail::DDA_IDX_SZ);
                 pref_y[c + 1] += yv;
                 pref_y2[c + 1] += yv * yv;
             }
@@ -761,9 +763,7 @@ inline std::vector<PsmHit> search_dda(
                             double tol = std::max(frag_tol_da, shifted * frag_tol_ppm * 1e-6);
 
                             // Continuous ±75 Da background-subtracted XCorr contribution on full cleaned peaks
-                            int cc = static_cast<int>(shifted);
-                            if (cc < 0) cc = 0;
-                            if (cc >= detail::DDA_IDX_SZ) cc = detail::DDA_IDX_SZ - 1;
+                            int cc = detail::clamp_bin(shifted, detail::DDA_IDX_SZ);
                             int w_lo = std::max(0, cc - 75);
                             int w_hi = std::min(detail::DDA_IDX_SZ, cc + 76);
                             double span_w = static_cast<double>(std::max(1, w_hi - w_lo));
@@ -777,9 +777,7 @@ inline std::vector<PsmHit> search_dda(
                             xc_var += ion_w * ion_w * std::max(1e-6, m2 - bg * bg);
 
                             // Occupancy-denoised matching for hyperscore & null-centered Poisson-LLR
-                            int b = static_cast<int>(shifted / BIN_W);
-                            if (b < 0) b = 0;
-                            if (b >= N_BINS) b = N_BINS - 1;
+                            int b = detail::clamp_bin(shifted / BIN_W, N_BINS);
                             double info, miss_pen;
                             if (const_frag_tol) {
                                 info = bin_info[b];
@@ -988,9 +986,7 @@ inline std::vector<PsmHit> search_dda(
                 if (theo_mz < mz_lo - 1.0 || theo_mz > mz_hi + 1.0) return;
                 double shifted = theo_mz * (1.0 + frag_shift_ppm * 1e-6) + frag_shift_da;
                 double tol = std::max(frag_tol_da, shifted * frag_tol_ppm * 1e-6);
-                int cc = static_cast<int>(shifted);
-                if (cc < 0) cc = 0;
-                if (cc >= detail::DDA_IDX_SZ) cc = detail::DDA_IDX_SZ - 1;
+                int cc = detail::clamp_bin(shifted, detail::DDA_IDX_SZ);
                 int w_lo = std::max(0, cc - 75);
                 int w_hi = std::min(detail::DDA_IDX_SZ, cc + 76);
                 double frac_w = std::min(1.0, (2.0 * tol) / static_cast<double>(std::max(1, w_hi - w_lo)));
