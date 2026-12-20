@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -271,11 +272,20 @@ inline void parse_one_spectrum(
         throw std::runtime_error("m/z and intensity array length mismatch in mzML spectrum");
     }
     const size_t m = tmp_mz.size();
+    constexpr double MAX_F32 = static_cast<double>(std::numeric_limits<float>::max());
+    auto valid_peak = [](double mz, double inten, float& fi) noexcept -> bool {
+        if (!std::isfinite(mz) || mz <= 0.0 || !std::isfinite(inten) || inten <= 0.0 || inten > MAX_F32) {
+            return false;
+        }
+        fi = static_cast<float>(inten);
+        return fi > 0.0f;
+    };
     bool sorted = true;
     double prev = -1.0;
     size_t valid = 0;
     for (size_t i = 0; i < m; ++i) {
-        if (std::isfinite(tmp_mz[i]) && tmp_mz[i] > 0.0 && std::isfinite(tmp_int[i]) && tmp_int[i] > 0.0) {
+        float fi = 0.0f;
+        if (valid_peak(tmp_mz[i], tmp_int[i], fi)) {
             if (tmp_mz[i] < prev) sorted = false;
             prev = tmp_mz[i];
             ++valid;
@@ -285,17 +295,19 @@ inline void parse_one_spectrum(
     out.intensity.reserve(valid);
     if (sorted) {
         for (size_t i = 0; i < m; ++i) {
-            if (std::isfinite(tmp_mz[i]) && tmp_mz[i] > 0.0 && std::isfinite(tmp_int[i]) && tmp_int[i] > 0.0) {
+            float fi = 0.0f;
+            if (valid_peak(tmp_mz[i], tmp_int[i], fi)) {
                 out.mz.push_back(tmp_mz[i]);
-                out.intensity.push_back(static_cast<float>(tmp_int[i]));
+                out.intensity.push_back(fi);
             }
         }
     } else {
         std::vector<std::pair<double, float>> pairs;
         pairs.reserve(valid);
         for (size_t i = 0; i < m; ++i) {
-            if (std::isfinite(tmp_mz[i]) && tmp_mz[i] > 0.0 && std::isfinite(tmp_int[i]) && tmp_int[i] > 0.0) {
-                pairs.emplace_back(tmp_mz[i], static_cast<float>(tmp_int[i]));
+            float fi = 0.0f;
+            if (valid_peak(tmp_mz[i], tmp_int[i], fi)) {
+                pairs.emplace_back(tmp_mz[i], fi);
             }
         }
         std::sort(pairs.begin(), pairs.end(), [](const auto& a, const auto& b) {
@@ -306,6 +318,11 @@ inline void parse_one_spectrum(
             out.intensity.push_back(kv.second);
         }
     }
+}
+
+inline bool is_hex_literal(const char* p, const char* lim) noexcept {
+    if (p < lim && (*p == '+' || *p == '-')) ++p;
+    return (p + 1 < lim && p[0] == '0' && (p[1] == 'x' || p[1] == 'X'));
 }
 
 } // namespace detail
@@ -347,6 +364,7 @@ inline SpectraRun read_mzml(const std::string& path, int n_threads = 0) {
     }
 
     const int64_t n = static_cast<int64_t>(spans.size());
+    if (n == 0) throw std::runtime_error("mzML file contains zero spectra: " + path);
     std::vector<detail::RawSpectrum> raw(static_cast<size_t>(n));
     std::string err_msg;
     bool has_err = false;
@@ -496,7 +514,7 @@ inline SpectraRun read_mgf(const std::string& path) {
                 const char* p = line.c_str() + first + 8;
                 const char* lim = line.c_str() + last;
                 while (p < lim && (*p == ' ' || *p == '\t')) ++p;
-                if (p + 1 < lim && p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+                if (detail::is_hex_literal(p, lim)) {
                     throw std::runtime_error("Hex PEPMASS not allowed in MGF at line " + std::to_string(line_no));
                 }
                 char* end1 = nullptr;
@@ -511,6 +529,9 @@ inline SpectraRun read_mgf(const std::string& path) {
                     const char* p2 = end1;
                     while (p2 < lim && (*p2 == ' ' || *p2 == '\t')) ++p2;
                     if (p2 < lim) {
+                        if (detail::is_hex_literal(p2, lim)) {
+                            throw std::runtime_error("Hex PEPMASS intensity not allowed in MGF at line " + std::to_string(line_no));
+                        }
                         char* end2 = nullptr;
                         double pi_val = std::strtod(p2, &end2);
                         if (end2 == p2 || end2 > lim || !std::isfinite(pi_val) || pi_val < 0.0) {
@@ -540,6 +561,9 @@ inline SpectraRun read_mgf(const std::string& path) {
                 }
                 const char* p = line.c_str() + first;
                 const char* lim = line.c_str() + last;
+                if (detail::is_hex_literal(p, lim)) {
+                    throw std::runtime_error("Hex peak m/z not allowed in MGF at line " + std::to_string(line_no));
+                }
                 char* end1 = nullptr;
                 double m = std::strtod(p, &end1);
                 if (end1 == p || end1 >= lim || !std::isfinite(m) || m <= 0.0 || (*end1 != ' ' && *end1 != '\t')) {
@@ -547,9 +571,13 @@ inline SpectraRun read_mgf(const std::string& path) {
                 }
                 const char* p2 = end1;
                 while (p2 < lim && (*p2 == ' ' || *p2 == '\t')) ++p2;
+                if (detail::is_hex_literal(p2, lim)) {
+                    throw std::runtime_error("Hex peak intensity not allowed in MGF at line " + std::to_string(line_no));
+                }
                 char* end2 = nullptr;
                 double inten = std::strtod(p2, &end2);
-                if (end2 == p2 || end2 > lim || !std::isfinite(inten) || inten < 0.0) {
+                constexpr double MAX_F32 = static_cast<double>(std::numeric_limits<float>::max());
+                if (end2 == p2 || end2 > lim || !std::isfinite(inten) || inten < 0.0 || inten > MAX_F32) {
                     throw std::runtime_error("Invalid peak intensity in MGF at line " + std::to_string(line_no));
                 }
                 if (end2 < lim) {
@@ -571,7 +599,10 @@ inline SpectraRun read_mgf(const std::string& path) {
                     }
                 }
                 if (inten > 0.0) {
-                    peaks.emplace_back(m, static_cast<float>(inten));
+                    float fi = static_cast<float>(inten);
+                    if (fi > 0.0f) {
+                        peaks.emplace_back(m, fi);
+                    }
                 }
             }
         }
