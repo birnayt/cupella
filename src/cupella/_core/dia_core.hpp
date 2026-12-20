@@ -3959,7 +3959,13 @@ inline std::vector<double> interference_weighted_precursor_quant_batch_cpp(
     constexpr double kDelta2 = kDelta * kDelta;
     constexpr double kGammaMiss = 0.25;
     constexpr double kCNeg = 0.50;
-    constexpr double kCapMult = 4.0;
+    static constexpr double kCapMult = 4.0;
+    static constexpr double kUSatMax = std::numeric_limits<double>::max() / kCapMult;
+    static constexpr double kEtaClamp = 500.0;
+    // Preserve bit-exact parity with v0.3.0 on normal u and avoid kCapMult / u overflow on subnormals.
+    const auto sat_rel = [](double u) noexcept -> double {
+        return (u > kUSatMax) ? kCapMult : ((u * kCapMult) / (u + kCapMult));
+    };
     int nt = n_threads;
 #ifdef _OPENMP
     if (nt <= 0) nt = omp_get_max_threads();
@@ -4076,7 +4082,7 @@ inline std::vector<double> interference_weighted_precursor_quant_batch_cpp(
                 double s = vec_b[i];
                 for (size_t j = i + 1; j < k; ++j) s -= mat_a[i * k + j] * beta[j];
                 const double d = mat_a[i * k + i];
-                beta[i] = (std::abs(d) > 1e-15) ? (s / d) : 0.0;
+                beta[i] = (std::abs(d) > 1e-15) ? (s / d) : ((std::isnan(d) || std::isnan(s)) ? qnan : 0.0);
             }
             double mean_b = 0.0;
             for (size_t i = 0; i < k; ++i) mean_b += beta[i];
@@ -4197,8 +4203,7 @@ inline std::vector<double> interference_weighted_precursor_quant_batch_cpp(
                     for (size_t f = 0; f < nf_max; ++f) {
                         const size_t idx = ri * nf_max + f;
                         if (obs[idx]) {
-                            const double u = F[idx] / rm;
-                            s_sat_rel += (u * kCapMult) / (u + kCapMult);
+                            s_sat_rel += sat_rel(F[idx] / rm);
                         }
                     }
                     log_prior[i] = std::log2(rm) + std::log2(std::max(s_sat_rel, 1e-300));
@@ -4279,6 +4284,7 @@ inline std::vector<double> interference_weighted_precursor_quant_batch_cpp(
                     const double rm = row_med[ri];
                     const double log2_rm = std::log2(rm);
                     double s_cln_rel = 0.0;
+                    bool needs_log = false;
                     for (size_t f = 0; f < nf_max; ++f) {
                         const size_t idx = ri * nf_max + f;
                         if (!obs[idx]) continue;
@@ -4286,15 +4292,50 @@ inline std::vector<double> interference_weighted_precursor_quant_batch_cpp(
                         const int64_t fi = f_to_act[f];
                         if (fi >= 0) {
                             const double eta = beta[i] + alpha[static_cast<size_t>(fi)];
+                            const double d_eta = eta - log2_rm;
+                            if (std::abs(d_eta) > kEtaClamp) needs_log = true;
                             const double z = (L[idx] - eta) * inv_sc;
                             const double wr = (z > 0.0) ? (1.0 / (1.0 + z * z)) : 1.0;
-                            const double eta_rel = std::exp2(std::clamp(eta - log2_rm, -500.0, 500.0));
+                            const double eta_rel = std::exp2(std::clamp(d_eta, -kEtaClamp, kEtaClamp));
                             s_cln_rel += wr * u + (1.0 - wr) * eta_rel;
                         } else {
-                            s_cln_rel += (u * kCapMult) / (u + kCapMult);
+                            s_cln_rel += sat_rel(u);
                         }
                     }
-                    log_prior[i] = log2_rm + std::log2(std::max(s_cln_rel, 1e-300));
+                    // Route overflow and |eta - log2_rm| > kEtaClamp to unclamped log2sumexp; keep NaN propagating.
+                    if (std::isinf(s_cln_rel) || (needs_log && !std::isnan(s_cln_rel))) {
+                        // Unclamped log2-space summation avoids overflow and magic clamps across the full double range.
+                        buf.clear();
+                        for (size_t f = 0; f < nf_max; ++f) {
+                            const size_t idx = ri * nf_max + f;
+                            if (!obs[idx]) continue;
+                            const int64_t fi = f_to_act[f];
+                            if (fi >= 0) {
+                                const double eta = beta[i] + alpha[static_cast<size_t>(fi)];
+                                const double z = (L[idx] - eta) * inv_sc;
+                                const double wr = (z > 0.0) ? (1.0 / (1.0 + z * z)) : 1.0;
+                                if (wr > 0.0) buf.push_back(std::log2(wr) + (L[idx] - log2_rm));
+                                const double omw = 1.0 - wr;
+                                if (omw > 0.0) buf.push_back(std::log2(omw) + (eta - log2_rm));
+                            } else {
+                                const double sr = sat_rel(F[idx] / rm);
+                                if (sr > 0.0) buf.push_back(std::log2(sr));
+                            }
+                        }
+                        double log2_s = std::log2(1e-300);
+                        if (!buf.empty()) {
+                            double m = buf[0];
+                            for (size_t t = 1; t < buf.size(); ++t) {
+                                if (buf[t] > m) m = buf[t];
+                            }
+                            double e_sum = 0.0;
+                            for (double lt : buf) e_sum += std::exp2(lt - m);
+                            log2_s = std::max(m + std::log2(e_sum), log2_s);
+                        }
+                        log_prior[i] = log2_rm + log2_s;
+                    } else {
+                        log_prior[i] = log2_rm + std::log2(std::max(s_cln_rel, 1e-300));
+                    }
                 }
 
                 lap.assign(k * k, 0.0);
@@ -4305,11 +4346,13 @@ inline std::vector<double> interference_weighted_precursor_quant_batch_cpp(
                         const size_t rj = comp[j];
                         double ws = 0.0;
                         double num = 0.0;
+                        bool has_shared = false;
                         for (size_t fi = 0; fi < nf; ++fi) {
                             const size_t f = act_f[fi];
                             const size_t ii = ri * nf_max + f;
                             const size_t jj = rj * nf_max + f;
                             if (!obs[ii] || !obs[jj]) continue;
+                            has_shared = true;
                             const double zi = (L[ii] - beta[i] - alpha[fi]) * inv_sc;
                             const double zj = (L[jj] - beta[j] - alpha[fi]) * inv_sc;
                             const double wi = ((zi > 0.0) ? (1.0 / (1.0 + zi * zi)) : (1.0 / (1.0 + kCNeg * zi * zi))) * w_snr[ii];
@@ -4318,11 +4361,14 @@ inline std::vector<double> interference_weighted_precursor_quant_batch_cpp(
                             ws += wp;
                             num += wp * (L[ii] - L[jj]);
                         }
-                        if (ws <= 0.0) continue;
+                        if (!has_shared) continue;
                         const double denom = std::max(1.0, std::max(row_neff[ri], row_neff[rj]));
-                        const double le = kGammaMiss * std::max(0.0, denom - ws);
+                        const double gap = denom - ws;
+                        const double le = (gap > 0.0) ? (kGammaMiss * gap) : (std::isnan(gap) ? qnan : 0.0);
                         const double r_pr = log_prior[i] - log_prior[j];
-                        const double rij = (le > 0.0) ? ((num + le * r_pr) / (ws + le)) : (num / ws);
+                        const double rij = (ws > 0.0)
+                            ? ((le > 0.0) ? ((num + le * r_pr) / (ws + le)) : (num / ws))
+                            : ((ws == 0.0 && le > 0.0) ? r_pr : qnan);
                         const double wij = std::sqrt(ws + le);
                         lap[i * k + i] += wij;
                         lap[j * k + j] += wij;
