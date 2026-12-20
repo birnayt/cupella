@@ -11,6 +11,7 @@
 #include <cctype>
 #include <charconv>
 #include <cstdlib>
+#include <limits>
 #include <string_view>
 #ifdef __unix__
 #include <fcntl.h>
@@ -430,12 +431,19 @@ inline bool parse_int_sv(std::string_view sv, int32_t& out) noexcept {
     if (sv.empty()) return false;
     const char* b = sv.data();
     const char* e = b + sv.size();
+    constexpr int64_t kI32Min = static_cast<int64_t>(std::numeric_limits<int32_t>::min());
+    constexpr int64_t kI32Max = static_cast<int64_t>(std::numeric_limits<int32_t>::max());
     int64_t v = 0;
     auto r = std::from_chars(b, e, v);
-    if (r.ec == std::errc() && r.ptr == e) { out = static_cast<int32_t>(v); return true; }
+    if (r.ec == std::errc() && r.ptr == e) {
+        if (v < kI32Min || v > kI32Max) return false;
+        out = static_cast<int32_t>(v);
+        return true;
+    }
     double dv = 0.0;
     auto r2 = std::from_chars(b, e, dv);
     if (r2.ec == std::errc() && r2.ptr == e && std::isfinite(dv) && std::floor(dv) == dv) {
+        if (dv < static_cast<double>(kI32Min) || dv > static_cast<double>(kI32Max)) return false;
         out = static_cast<int32_t>(dv);
         return true;
     }
@@ -679,7 +687,9 @@ static py::object load_tsv_library_mmap_cpp(
                 int16_t fnum = 0;
                 if (c_fnum >= 0) {
                     int32_t fnv = 0;
-                    if (!parse_int_sv(fields[static_cast<size_t>(c_fnum)], fnv)) {
+                    if (!parse_int_sv(fields[static_cast<size_t>(c_fnum)], fnv) ||
+                        fnv < static_cast<int32_t>(std::numeric_limits<int16_t>::min()) ||
+                        fnv > static_cast<int32_t>(std::numeric_limits<int16_t>::max())) {
                         ch_fail[static_cast<size_t>(ck)] = 1; break;
                     }
                     fnum = static_cast<int16_t>(fnv);
@@ -687,7 +697,8 @@ static py::object load_tsv_library_mmap_cpp(
                 uint8_t fz = 1;
                 if (c_fz >= 0) {
                     int32_t fzv = 1;
-                    if (!parse_int_sv(fields[static_cast<size_t>(c_fz)], fzv)) {
+                    if (!parse_int_sv(fields[static_cast<size_t>(c_fz)], fzv) ||
+                        fzv > static_cast<int32_t>(std::numeric_limits<uint8_t>::max())) {
                         ch_fail[static_cast<size_t>(ck)] = 1; break;
                     }
                     fz = static_cast<uint8_t>(std::max<int32_t>(1, fzv));
