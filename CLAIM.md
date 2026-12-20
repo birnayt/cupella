@@ -1,30 +1,34 @@
-# Claims, Contracts, and Trusted Base (CUPELLA 0.2.0)
+# CUPELLA 0.3.0 — Verified Claim Contract (`CLAIM.md`)
 
-## 1. `OnCourse` / `Exits` Runtime Contract
+- **Version:** `0.3.0` (`Apache-2.0`)
+- **Verified `src_sha256`:** `9aebfd73fabbac778d1138ea9aabf2b206706c1bbceaa500e0d51c7cb138093d`
+- **Timestamp (UTC):** `2026-12-20T17:20:06Z`
+- **Public API:** `cupella.search(spectra, fasta=None, *, library=None, modifications=None, design=None, fdr=0.01, flr=0.01, threads=None)` (zero user-facing tuning knobs).
+- **CLI contract (`OnCourse` / `Exits`):** Atomic temp-file writes (refuses symlinks, exit 2). Exit 0 on success (including valid zero-hit runs); exit 2 on invalid input, missing files, corrupted mzML/MGF, non-UTF-8 TSV, or NaN/Inf/overflow records.
 
-- **`exit 0`:** Search completed cleanly; every output TSV, optional `protein_matrix.h5ad`, and `diagnostics.json` was written atomically via `tempfile.mkstemp` + `os.replace` (zero half-written files).
-- **`exit 2`:** Missing input file, missing FASTA when no spectral library is supplied, unsupported file format, empty or truncated/malformed `.mzML` or `.mgf` (zero spectra, missing/non-numeric/non-positive `PEPMASS=`, or malformed peak lines), empty `.fasta`, design TSV/DataFrame missing required `run_id` column, out-of-range `fdr`/`flr`, unknown modification specification, or symlink overwrite refusal (`Path.is_symlink()` checked on every TSV, JSON, and `.h5ad` output path). Non-standard amino-acid characters inside a FASTA sequence are skipped during digestion rather than rejected.
-- **Zero-hit runs:** Empty identification sets complete with `exit 0` and write valid header-bearing empty TSV tables readable by `pandas.read_csv(..., sep='\t')` (including `protein_group` index on `protein_matrix.tsv` and an `(n_runs, 0)` `AnnData` when `--h5ad` is requested). The `flr` argument sets the boolean `passes_flr` column (`global_flr <= flr`) on `ptm_sites.tsv`.
+## Verified Guarantees (86 `pytest` Tests, GCC 13 + Clang 18 `-Werror`, UBSan + `float-cast-overflow`)
 
-## 2. Mathematical & Invariance Claims
+1. **Zero-GPU CPU-only core:** Zero GPU/CUDA/PyTorch references in `src/`, `tests/`, or `pyproject.toml`. All OpenMP directives and calls are guarded by `#ifdef _OPENMP`.
+2. **Thread-count and order invariance:** `1t == Nt` bit-identical (`max|score diff| = 0.0`, `max|q diff| = 0.0`) on DDA and DIA (under matching `scikit-learn` version; `1.10.0` used here). Two-run DIA rename + reversal with MBR active (1,769,904 rows) gives `max|diff| = 0.0`, as do FASTA, TSV row/column, and MGF spectrum/peak shuffles.
+3. **Fail-closed I/O & bounds safety:** Non-ASCII/non-UTF-8 library TSVs fall back from `mmap` and are rejected fail-closed with `UnicodeDecodeError` (CLI exit 2). Float-to-int `m/z` bin casts use overflow-safe `clamp_bin` / `in_range_bin` across DDA, DIA (incl. `cf_bin`), and PTM.
+4. **Per-run DIA gating (`R >= 1`):** Every DIA PSM row exports `run_precursor_q` (equal to `precursor_q` for `R = 1`; strictly T/D-symmetric Multi-Knockoff+ on each run's Pass-2 scores for `R >= 2`). `protein_matrix` and `mbr_fa_override` require `(precursor_q <= fdr) & (protein_q <= fdr) & (run_precursor_q <= fdr)` (zero ungated transfer fill). Multi-run `psms.tsv` retains experiment-wide `precursor_q`; filter on `run_precursor_q` for per-run counts.
+5. **Compact default TSV export:** `CupellaResult.write()` filters exported `psms.tsv` and `peptides.tsv` to `q <= max(fdr, 0.05)` (both targets and decoys, preserving zero-hit headers; `--all-rows` / `write_all=True` writes unfiltered tables). In-memory DataFrames remain unfiltered.
+6. **Unified dual-seed selection (zero count-gated swap):** In Pass 1 and Pass 2, both `rank_score` and `lib_cos_coel * coel_p_wmean` are always evaluated and whichever yields more `(q <= 0.01, q <= 0.05)` anchors wins; per-run counts and winners are emitted in `diagnostics["calibration"][run_id]`.
+7. **Evidence-weighted cross-fit protein-group FDR:** 5-fold out-of-fold, T/D-symmetric evidence-weighted Occam parsimony (`w >= 0.5`) with unbiased SplitMix64 tie-breaking. 160-replicate exchangeable simulation gives 0.43% mean FDP at nominal 1% and 4.06% at nominal 5%.
+8. **Empirical-Bayes pairwise-Laplacian DIA quantification:** Non-iterative two-stage estimator with `<= 6.26e-15` max relative difference vs. Python across 3,000 real precursors (`<= 1.2e-13` across 6,000 randomized matrices spanning `1e-100..1e+100`) and 0 non-converged precursors.
+9. **Null-class coverage (all 5 classes):**
+   - `depth`: 3 real-yeast 12,513-spectrum precursor-shifted nulls (`+7.31 Th`, `-9.77 Th`, `+7.31 Th + 1,000x` TIC ramp) all return 0 at 1% and 5% (0 proteins).
+   - `shuffle`: 2-run DIA MBR rename + reverse (1,769,904 rows) `max|diff| = 0.0`; TSV row/col shuffle bit-identical.
+   - `seed`: 5 CV-fold seeds on real DDA 2 fmol give mean pairwise flip share 1.25% (any-seed 2.56%, SD 14.57 T+E PSMs). On DIA *E. coli* 6-frag (5 seeds): HGB-only `0.76%` pairwise (SD `6.43`, vs. `0.2.0` `0.82%`, SD `13.90`); CV-fold + HGB `2.13%` pairwise (`4.27%` any-flip, SD `16.57`; `2.04%` with HGB pinned to 200 trees).
+   - `role_swap`: `PXD028735` Human DDA vs. *E. coli* FASTA returns 0 at 1% and 16 PSMs at 5% (0 proteins at 1%); *E. coli* DDA vs. Human FASTA returns 34 PSMs at 1% (12 exact homologs), 59 at 5%, 0 proteins at 1%, and 24 at 5%.
+   - `structureless`: 4 constant-density DDA sizes (500, 2,000, 10,000, 30,000 spectra) all return 0 at 1% and 5% (0 proteins); 3-size `R = 2` structureless DIA unit tests return 0 at 1% and 5%.
+10. **Timing & `converged` note:** All 9 paired 0.2.0 vs. 0.3.0 DIA wall-clock and peak-RSS runs executed in fresh isolated 16-CPU cloud containers (`st_dev` recorded per run). `rescoring.converged` and `cap_hit` track L2 logistic IRLS only; the HGB early-stopping ceiling of 600 trees is a binding runtime cap on deep DIA (see `hgb_selected_iters` in `diagnostics`).
 
-- **Thread determinism (`1t == Nt`):** DDA (`pool1`, 1 vs. 4 threads), DIA (`AIF_Ecoli_01` 1/25 slice, 1 vs. 8 threads, `n = 16,972`), library expansion, and C++20 `compete_dia_fragments` are bit-identical (`max |diff| = 0.0`) across thread counts.
-- **Input-order and filename-rename invariance:** Multi-run searches canonicalize run order by a deterministic spectrum-content fingerprint (`_run_content_fingerprint`) rather than filename string, and use `SplitMix64`-hashed subsampling. Renaming and reversing both DDA (`pool1`/`pool2`) and DIA (`CondA_Alpha`/`CondB_Alpha`, `n = 116,214`) inputs yields bit-identical score arrays (`max |diff| = 0.0`). Permuting FASTA protein entries preserves sorted identification tables within `1e-10`.
-- **Label-free tie-breaking:** Exact float64 score ties in DDA ranking are broken by a deterministic `FNV-1a` + `SplitMix64` hash of `(sequence, pair_id, charge, isotope_err, mods)` without consulting `decoy_rank` or `is_target`.
-- **Paired Multi-Knockoff+ FDR:** Under exact exchangeability of null targets and their `m = 3` paired decoys, `(1 + D) / (m * max(1, T))` controls finite-sample FDR at or below nominal `q` at PSM, precursor, and peptide levels. Multi-run DIA maps per-run scores to 3-fold `pair_id`-cross-fit empirical decoy survival before global `max_r` aggregation, preserving null-pair exchangeability while preventing a single heavy-tailed run from dominating.
-- **Cross-fit picked protein-group FDR:** `picked_protein_group_fdr` fits its monotone isotonic PEP/Bayes-factor map strictly out-of-fold across `K = 5` protein-group-disjoint folds assigned by `SplitMix64` of the canonical leading protein name. Verified on a 160-replicate exchangeable simulation (`100` true + `6,000` null proteins, `m = 3`): `0.52% ± 0.08%` mean FDP at nominal `1%` and `4.64% ± 0.20%` at nominal `5%` (`0` discoveries on pure global null).
-- **Differential twin parity:** C++20/Python implementations match the plain-Python reference `cupella.twin` and `scipy.integrate.quad` (`averagine3 < 1e-12`, `nnls < 1e-7`, `multi_knockoff_q < 1e-12`, and `picked_protein_group_fdr` 5-fold cross-fit Laplace-Bayes score `< 1e-12`), tested in `tests/test_cupella.py` (`23` tests).
+## Explicit Non-Claims
 
-## 3. Explicit Non-Claims
-
-- **Not strictly constant-free:** CUPELLA exposes zero user-facing tuning knobs, while retaining fixed dimensionless constants (audited with `0.5x / 2x` sweeps in `C3_CONSTANT_AUDIT.md`).
-- **Not strictly `<= 1.0%` raw DIA entrapment FDP in every proteome:** Real LC-column carryover and near-isobaric 7–8-mer peptide anagrams remain above exact `1.0x` decoy expectation in the extreme `1%` DIA tail (`1.3–1.6x` on *E. coli* 6-frag, HeLa, and Yeast; `2.17x` on top-12 *E. coli*). Unfiltered global precursor eFDP is `1.38–1.69%` on Yeast/HYE/HeLa/*E. coli* 6-frag (`1.00%` archaeal-only *E. coli*, `0.78%` archaeal-only Yeast, `2.30%` top-12 *E. coli*), so CUPELLA is described as **entrapment-audited** rather than claiming exact `<= 1.0%` DIA tail calibration.
-- **Not a replacement for raw vendor converters or external neural spectral predictors:** Proprietary `.raw`/`.wiff`/`.d` files must be converted to centroided `.mzML`/`.mgf` externally. Library-free DIA uses a weight-free analytical model; supply a predicted `.tsv` library for deeper coverage.
-- **PTM localization is DDA-only:** DIA PTM site localization is not implemented in `0.2.0`. The `k_match` benchmark column uses known synthetic stoichiometry unavailable in discovery runs; raw unfiltered FLR (`10.96%` on held-out pools 4–5 at 1% FLR) is reported openly alongside it.
-- **No trapped ion-mobility (4D/timsTOF) support:** `0.2.0` supports 3D (`m/z`, `RT`, intensity) DDA and DIA; trapped ion mobility (`1/K0`) is not modeled.
-- **Portable binary & packaging hygiene:** On Linux, `_cupella_ext` is compiled as a position-independent shared object (`-fPIC`, ELF `ET_DYN`, `e_type == 3`) with zero non-PIE executables; every `<omp.h>` include and `#pragma omp` directive is guarded by `#ifdef _OPENMP`.
-
-## 4. Trusted Computing Base
-
-- C++20 standard library, `zlib`, `pybind11`, optional OpenMP (`libgomp`), and Python packages `numpy`, `scipy`, `pandas`, `scikit-learn` (optional: `anndata`, `pyarrow`).
-- External benchmark datasets, FASTAs, and predicted libraries (all verified `UNKNOWN = 0` via permissive tryptic annotation; see `benchmarks/numbers.json` for exact `r` ratios and `src_sha256`).
+- **Not strictly constant-free:** 10 constants remain on the open list in `C3_CONSTANT_AUDIT.md` (4 `CLIFF/HEURISTIC`: `ms2_rho_ref`, `ms2_rho_mult` ceiling, `pre_tol` multiplier, `rt_w_coel`; plus 6 flat/infra seed-path constants).
+- **Rank-0-exact DDA pre-filter:** Pruned candidates contribute approximate upper bounds (weights 0.45 / 0.70 / 0.85) to per-spectrum `z`-normalization (rank-0 matches and per-candidate features are identical across 109,830 tested spectra; final 1% sets differ slightly vs. exhaustive).
+- **Protein-level eFDP:** Internal DIA all-entrapment protein eFDP spans 1.32%–4.52% at nominal 1% (open-tier archaeal `PYRFU` 0.00%–1.30%, all-foreign 2.21%–3.02%).
+- **Wrong-species DIA controls at 5%:** Two wrong-species DIA searches return 0 at 1% and nonzero calls at 5% (*E. coli* vs. Yeast + *P. furiosus*: 8 precs, 8 prots; Mouse Cortex vs. *E. coli* + *P. furiosus*: 15 precs, 0 prots, 9 exact I/L mouse matches). Never-run *P. furiosus* and *A. thaliana* return 0 at 1%, 5%, and protein 1%.
+- **Compiled decoy seed & `scikit-learn` version:** The compiled Sinkhorn decoy seed is deterministic and not yet varied in the seed test; results are reproducible under matching `scikit-learn` (`1.10.0`).
+- **Open formats & PTM scope:** Proprietary `.raw`, `.wiff`, and `.d` files must be converted externally. No `c/z` ion EThcD support or TMT/SILAC. DIA phosphosite localization awaits a predicted human phospho library (note `PXD014525` is in AlphaPeptDeep's published training list, Zeng et al. 2022).

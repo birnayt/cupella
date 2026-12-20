@@ -1,5 +1,41 @@
 # Changelog
 
+All notable changes to CUPELLA are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.3.0] - 2026-12-20
+
+### Added
+- **Per-run DIA `run_precursor_q` and matrix gating (`src/cupella/engine.py`):** Computes strictly T/D-symmetric Multi-Knockoff+ per-run `q`-values (`run_precursor_q == precursor_q` for `R = 1`) and gates `protein_matrix` and `mbr_fa_override` on `run_precursor_q <= fdr` (zero ungated transfers).
+- **T/D-symmetric narrow-window cross-run MBR (`src/cupella/engine.py`):** Leave-one-run-out RT alignment and 432-feature rescoring for `R >= 2` runs under canonical I/L sequence-hash CV folds.
+- **High-throughput DIA & DDA core (`src/cupella/_core/`):** C++20 `mmap` parallel TSV loader (14.75 s vs. 38.41 s on 3.1 GB library), cached SoA 0.02-Da `DiaRunIndex`, compact 16-byte OpenMP tree evaluator, dense Multi-Knockoff+, flat peptide arenas, and rank-0-exact 1/128-Da `uint16_t` DDA pre-filter.
+- **Stationary Sinkhorn DIA decoys (`src/cupella/_core/lib_core.hpp`):** Conditional `p`-stationary 20x20 Sinkhorn-Knopp transport with derived `m`-NN affinity scale, probit-space 124-parameter Ridge `iRT` model, `±1e-4` Da `m/z` bounds, and `b1`/`y1` shifting.
+- **DIA PTM localization & Godambe empirical-Bayes prior (`src/cupella/ptm.py`):** Extends 7-class Bayes-factor phosphosite localization to DIA and replaces `_BETA_PRIOR_CENTER`/`_BETA_PRIOR_LOG_SD` with a derived Godambe composite-likelihood sandwich prior (0.5/0.6 retained only when fewer than 10 anchor PSMs qualify).
+- **Default compact TSV output (`src/cupella/engine.py`, `src/cupella/cli.py`):** `CupellaResult.write()` filters exported `psms.tsv` and `peptides.tsv` to `q <= max(fdr, 0.05)` by default (preserving targets, decoys, and zero-hit headers), cutting 4-run Exploris HYE `psms.tsv` from 24.12 GB to 374.20 MB; pass `--all-rows` for unfiltered export.
+- **Per-run seed-selection diagnostics (`src/cupella/engine.py`):** Emits both seeds' `(q <= 0.01, q <= 0.05)` anchor counts and winner in `diagnostics["calibration"][run_id]`.
+
+### Changed
+- **Evidence-weighted cross-fit protein-group FDR (`src/cupella/fdr.py`):** 5-fold out-of-fold, T/D-symmetric evidence-weighted Occam parsimony (`w >= 0.5`) with unbiased hash tie-breaking, cutting deep Orbitrap DIA all-foreign PG eFDP from 7.00%–8.91% to 2.27%–3.02% (archaeal `PYRFU` 0.70%–1.30%).
+- **Unified dual-seed DIA Pass-1/Pass-2 seeding (`src/cupella/engine.py`):** Always evaluates both `rank_score` and `lib_cos_coel * coel_p_wmean` (no count-gated estimator swap) and selects the seed with more `(q <= 0.01, q <= 0.05)` anchors; lifts SCIEX TripleTOF 5600 SWATH-MS from 0 to 9,949 pf precs (1,803 proteins).
+- **Deterministic HGB early stopping & IRLS convergence (`src/cupella/engine.py`):** I/L-grouped paired-SE inner early stopping + full outer-fold refit up to a binding 600-tree runtime ceiling (200 small-sample fallback); raises IRLS `max_iter` 18 -> 50 so all 4 open-tier DIA runs exit IRLS-converged.
+- **Empirical-Bayes pairwise-Laplacian DIA quantification (`src/cupella/quant.py`, `src/cupella/_core/dia_core.hpp`):** Non-iterative two-stage estimator (credit `@birnayt` for diagnosing median-polish non-convergence and singleton-fragment inflation in PR `#2`), cutting HYE 4-run *E. coli* IQR 0.980 -> 0.305 and 9-fold Exploris Yeast bias 1.019 -> 0.015.
+- **Same-hardware 16-CPU speed & peak RAM:** HYE 4-run 821.48 -> 563.34 s (1.46x), RSS 49,221 -> 37,386 MB (-24.0%); Gamma 517.21 -> 334.67 s (1.55x), RSS 32,995 -> 25,568 MB (-22.5%); Cond. B DDA isolated 82.48 -> 25.67 s (3.21x), RSS 8,204 -> 5,772 MB (-29.6%).
+- **Constant-cliff audit (`C3_CONSTANT_AUDIT.md`):** **10 open constants remain** (4 `CLIFF/HEURISTIC`: `ms2_rho_ref`, `ms2_rho_mult` ceiling, `pre_tol` multiplier, `rt_w_coel`; plus 6 flat/infra seed-path constants).
+
+### Fixed
+- **Non-UTF-8 TSV safety (`src/cupella/_core/bindings.cpp`, `src/cupella/library.py`):** `mmap` parser falls back on non-ASCII bytes and NULL-checks all `PyUnicode`/`PyList` allocations; `pyarrow` fallback enforces `check_utf8=True` and rejects binary columns fail-closed with `UnicodeDecodeError` (CLI exit 2).
+- **Community PRs `#1, #3, #4, #5, #6` (credit `@birnayt`):** Carried forward exact `ceil(tol*100)+1` fragment-competition probing, overflow-safe `_log2sumexp`, RT-sorted MS1 indexing, `clamp_bin`/`in_range_bin`, and zero-spectra mzML / float32 / MGF hex checks.
+- **DIA NNLS `cf_bin` & MS1 index sorting (`src/cupella/_core/dia_core.hpp`):** Fixed `int32_t` overflow in `cf_bin` at extreme `m/z >= 2.15e8` and routed `build_dia_run_index` through `build_ms1_inverted_index`.
+
+### Known tradeoffs vs. 0.2.0
+- Per-run `protein_matrix` gating raises HYE 4-run missingness from 0.15%–0.50% (ungated broadcast in 0.2.0) to 7.96%–29.39% (like-for-like with AlphaDIA) and reduces quantified counts.
+- Evidence-weighted Occam parsimony collapses zero-unique-peptide paralogue splits (HeLa 0.5h 4,360 -> 4,017; HYE 4-run 8,606 -> 8,567) and removes length bias (*E. coli* 6-frag all-entrap PG eFDP 3.19% -> 4.52%, PY 1.89%).
+- Unified Pass-2 dual-seed selection chose `coel` narrowly over `rank` on HeLa 0.5h (5,684 vs. 5,406), dropping HeLa 0.5h 29,540 -> 27,645 precs (while lifting blind Human 1-run 53,153 -> 55,136, HeLa 1h 46,179 -> 47,056, and Yeast 38,570 -> 39,805).
+- HYE 4-run Yeast median is 1.031 (vs. 1.001 in 0.2.0) and Gamma Yeast is 0.977 (vs. 1.007), while all three species IQRs tighten.
+- Wrong-species DIA at 5% FDR: *E. coli* vs. Yeast + *P. furiosus* returns 8 precs / 8 prots (0 at 1%); Mouse Cortex vs. *E. coli* + *P. furiosus* returns 15 precs / 0 prots (0 at 1%, 9 exact I/L mouse matches). **10 open constants remain** (4 cliffs + 6 flat seed-path).
+
 ## [0.2.0] - 2026-12-19
 
 ### Added
@@ -17,11 +53,6 @@
 - Added `scikit-learn>=1.3` to core dependencies in `pyproject.toml` and optional `fast-io = ["pyarrow>=12.0"]`.
 - DIA MaxLFQ protein quantification uses the top 6 library transitions (`fa_0..fa_5`) while all 12 contribute to identification scoring and fragment competition, keeping HYE 4-run medians accurate (`Yeast +1.001`, shared `*E. coli* -1.979`) at `0.15–0.50%` missingness.
 - Verified on 4 newly acquired sealed PRIDE holdout runs (`Fig2HeLa_1h_DIA`, `AIF_Yeast_01`, `yeast_ups1_50fmol_r2`, `DDA_HYE_CondA_Alpha_01` FTMS DDA).
-
-All notable changes to CUPELLA are documented in this file.
-
-The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [0.1.0] - 2026-12-19
 

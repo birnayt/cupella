@@ -223,18 +223,6 @@ class MonotoneRTModel:
             return np.full_like(irt, 0.5 * (self.rt_min + self.rt_max), dtype=np.float64)
         return np.interp(irt, self.x_knots, self.y_knots)
 
-    def window(self, irt: np.ndarray, n_sigma: float = 4.5) -> tuple[np.ndarray, np.ndarray]:
-        if not self.valid:
-            return (
-                np.full(irt.shape, self.rt_min, dtype=np.float32),
-                np.full(irt.shape, self.rt_max, dtype=np.float32),
-            )
-        pred = self.predict(irt)
-        half = max(0.5, n_sigma * self.sigma_rt)
-        lo = np.clip(pred - half, self.rt_min, self.rt_max).astype(np.float32)
-        hi = np.clip(pred + half, self.rt_min, self.rt_max).astype(np.float32)
-        return lo, hi
-
 
 def fit_monotone_rt(
     irt: np.ndarray,
@@ -432,6 +420,7 @@ def fit_oof_ridge_rt(
     n_folds: int = 3,
     seq_features: np.ndarray | None = None,
     per_fold_anchors: list[np.ndarray] | None = None,
+    seq_inv: np.ndarray | None = None,
 ) -> tuple[np.ndarray, float, bool]:
     """Strictly out-of-fold ridge RT predictor with GCV regularization, Huber weights, and PAVA gradient curve.
 
@@ -467,35 +456,50 @@ def fit_oof_ridge_rt(
 
         # Deduplicate training anchors by (sequence, n_ox_m, n_phospho, charge) using median RT
         groups: dict[tuple[str, int, int, int], list[int]] = {}
+        ox_l = n_ox_m
+        ph_l = n_phospho
+        ch_l = charge
         for idx in tr_anch.tolist():
-            key = (sequences[idx], int(n_ox_m[idx]), int(n_phospho[idx]), int(charge[idx]))
+            key = (sequences[idx], int(ox_l[idx]), int(ph_l[idx]), int(ch_l[idx]))
             groups.setdefault(key, []).append(idx)
         n_uniq = len(groups)
 
+        def _fast_group_medians() -> tuple[np.ndarray, np.ndarray]:
+            ri_a = np.empty(n_uniq, dtype=np.int64)
+            rr_a = np.empty(n_uniq, dtype=np.float64)
+            for gi, vs in enumerate(groups.values()):
+                ri_a[gi] = vs[0]
+                lv = len(vs)
+                if lv == 1:
+                    rr_a[gi] = rts[vs[0]]
+                elif lv == 2:
+                    rr_a[gi] = 0.5 * (rts[vs[0]] + rts[vs[1]])
+                else:
+                    rr_a[gi] = float(np.median(rts[vs]))
+            return ri_a, rr_a
+
         if n_uniq < 180:
-            rep_idx = np.array([vs[0] for vs in groups.values()], dtype=np.int64)
-            rep_rt = np.array([float(np.median(rts[vs])) for vs in groups.values()], dtype=np.float64)
+            rep_idx, rep_rt = _fast_group_medians()
             mod = fit_monotone_rt(irts[rep_idx], rep_rt, rt_min, rt_max)
             rt_pred[val_m] = mod.predict(irts[val_m])
             oof_sigmas.append(mod.sigma_rt)
             valid_any = valid_any or mod.valid
             continue
 
-        if X_all is None:
-            if seq_features is not None:
-                X_all = np.hstack([
-                    seq_features,
-                    irts[:, None],
-                    n_ox_m.astype(np.float64)[:, None],
-                    n_phospho.astype(np.float64)[:, None],
-                    charge.astype(np.float64)[:, None],
-                ])
-            else:
+        rep_idx, rep_rt = _fast_group_medians()
+        if seq_features is not None:
+            d_seq = int(seq_features.shape[1])
+            X_tr = np.empty((n_uniq, d_seq + 4), dtype=np.float64)
+            X_tr[:, :d_seq] = seq_features[seq_inv[rep_idx]] if seq_inv is not None else seq_features[rep_idx]
+            X_tr[:, d_seq] = irts[rep_idx]
+            X_tr[:, d_seq + 1] = n_ox_m[rep_idx]
+            X_tr[:, d_seq + 2] = n_phospho[rep_idx]
+            X_tr[:, d_seq + 3] = charge[rep_idx]
+        else:
+            if X_all is None:
                 X_all = _featurize_peptides_rt(sequences, n_ox_m, n_phospho, charge, irts)
+            X_tr = X_all[rep_idx]
 
-        rep_idx = np.array([vs[0] for vs in groups.values()], dtype=np.int64)
-        rep_rt = np.array([float(np.median(rts[vs])) for vs in groups.values()], dtype=np.float64)
-        X_tr = X_all[rep_idx]
         mu = np.mean(X_tr, axis=0)
         sd = np.std(X_tr, axis=0)
         active = sd > 1e-8
@@ -514,8 +518,24 @@ def fit_oof_ridge_rt(
         w2 = _fit_ridge_gcv(Z_tr, yc, weights=huber_w)
 
         yt_hat = y_mu + (Z_tr @ w2)
-        Z_val = (X_all[val_m][:, active] - mu[active]) / sd[active]
-        yv_hat = y_mu + (Z_val @ w2)
+        # Fold standardization into w_full/bias_eff to score validation rows with zero full-matrix copy
+        w_full = np.zeros(X_tr.shape[1], dtype=np.float64)
+        w_full[active] = w2 / sd[active]
+        bias_eff = y_mu - float(np.dot(mu[active], w_full[active]))
+        if seq_features is not None:
+            d_seq = int(seq_features.shape[1])
+            seq_scores_all = seq_features @ w_full[:d_seq]
+            seq_val = seq_scores_all[seq_inv[val_m]] if seq_inv is not None else seq_scores_all[val_m]
+            yv_hat = (
+                bias_eff
+                + seq_val
+                + irts[val_m] * w_full[d_seq]
+                + n_ox_m[val_m] * w_full[d_seq + 1]
+                + n_phospho[val_m] * w_full[d_seq + 2]
+                + charge[val_m] * w_full[d_seq + 3]
+            )
+        else:
+            yv_hat = bias_eff + (X_all[val_m] @ w_full)
         # Monotone isotonic post-calibration captures nonlinear LC gradient ramps strictly inside training fold
         pava = fit_monotone_rt(yt_hat, rep_rt, rt_min, rt_max, weights=huber_w)
         if pava.valid:

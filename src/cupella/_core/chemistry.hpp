@@ -84,52 +84,6 @@ inline uint64_t fnv1a_64(std::string_view s) {
     return h;
 }
 
-// Generate m distinct, I/L-collision-free decoys for a tryptic peptide.
-// Preserves terminal K/R (if present), length, amino-acid composition, and exact neutral mass.
-// Uses deterministic pseudo-reverse (k=0) and seeded Fisher-Yates interior shuffles (k>=1).
-inline std::vector<std::string> generate_paired_decoys(
-    const std::string& seq,
-    int m,
-    const std::unordered_set<std::string>& forbidden_il
-) {
-    std::vector<std::string> out;
-    out.reserve(static_cast<size_t>(std::max(m, 0)));
-    const size_t n = seq.size();
-    if (n < 3 || m <= 0) return out;
-    bool keep_cterm = (seq.back() == 'K' || seq.back() == 'R');
-    size_t end = keep_cterm ? (n - 1) : n;
-    std::string seq_il = normalize_il(seq);
-    std::unordered_set<std::string> local_seen;
-    local_seen.insert(seq_il);
-
-    uint64_t seed = fnv1a_64(seq_il) ^ 0xA5A55A5A12345678ULL;
-    for (int k = 0; k < m; ++k) {
-        std::string cand = seq;
-        bool placed = false;
-        for (int attempt = 0; attempt < 32; ++attempt) {
-            cand = seq;
-            // Independent deterministic Fisher-Yates interior shuffle of [0, end)
-            // (eliminates reverse-peptide complementary b/y anti-correlation & matches foreign-species null)
-            for (size_t i = end - 1; i > 0; --i) {
-                size_t j = static_cast<size_t>(splitmix64(seed) % (i + 1));
-                std::swap(cand[i], cand[j]);
-            }
-            std::string cil = normalize_il(cand);
-            if (local_seen.find(cil) == local_seen.end() && forbidden_il.find(cil) == forbidden_il.end()) {
-                local_seen.insert(std::move(cil));
-                out.push_back(std::move(cand));
-                placed = true;
-                break;
-            }
-        }
-        if (!placed) {
-            // Degenerate homopolymer: mark empty so caller skips pair cleanly (preserves exact symmetry!)
-            out.emplace_back();
-        }
-    }
-    return out;
-}
-
 // Senko et al. (1995) averagine C4.9384 H7.7583 N1.3577 O1.4773 S0.0417 (avg mass 111.1254 Da)
 // Poisson/binomial approximation for normalized [M0, M+1, M+2] relative intensities
 inline std::array<double, 3> averagine_envelope3(double neutral_mass) {
@@ -167,7 +121,7 @@ inline double mod_type_mass(uint8_t code) {
 }
 
 inline double compute_neutral_mass(
-    const std::string& seq,
+    std::string_view seq,
     const std::array<double, 128>& aa,
     uint8_t n_mods = 0,
     const uint8_t* mod_type = nullptr
@@ -218,10 +172,27 @@ inline double analytical_irt(const std::string& seq) {
     return (s + 0.0) * std::max(0.25, kl);
 }
 
+struct PfFast {
+    uint64_t seq_off = 0;       // byte offset into DigestDB::pf_seq_chars
+    uint8_t  seq_len = 0;       // peptide length
+    uint8_t  n_mods = 0;        // 0, 1, or 2
+    int8_t   mod_pos[2] = {-1, -1};
+    uint8_t  mod_type[2] = {0, 0};
+    uint8_t  n_phos_st = 0;     // count of mod_type==2 on S or T
+    uint8_t  has_cterm_mod = 0; // 1 if any mod sits on seq_len - 1
+};
+static_assert(sizeof(PfFast) == 16, "PfFast must stay 16 bytes");
+
 struct DigestDB {
-    std::vector<std::string> sequences;      // all target + decoy sequences (raw, I/L preserved)
+    std::vector<char> seq_chars;             // flat contiguous arena of all target + decoy sequences (raw, I/L preserved)
+    std::vector<uint64_t> seq_off;           // offsets into seq_chars (length n_sequences + 1)
     std::vector<Peptidoform> peptidoforms;   // sorted strictly by neutral_mass, then tie-broken deterministically
     std::vector<double> sorted_masses;       // parallel array for binary search
+    std::vector<PfFast> pf_fast;             // compact 16-byte metadata parallel to peptidoforms
+    std::vector<char> pf_seq_chars;          // contiguous sequences packed in sorted-mass peptidoform order
+    static constexpr int MASS_BIN_LO = 400;
+    static constexpr int MASS_BIN_HI = 6001;
+    std::vector<int64_t> mass_bin_off;       // 1-Da prefix index into sorted_masses over [MASS_BIN_LO, MASS_BIN_HI]
     std::vector<std::string> protein_names;  // sorted canonical
     // Mapping orig_pep_id -> protein indices (CSR)
     std::vector<int64_t> pep_prot_offsets;
@@ -229,6 +200,15 @@ struct DigestDB {
     std::vector<std::string> target_peps_il;
     int32_t n_pairs = 0;
     int32_t n_decoys_per_target = 1;
+
+    inline size_t n_sequences() const {
+        return seq_off.empty() ? 0 : (seq_off.size() - 1);
+    }
+
+    inline std::string_view seq_view(int32_t idx) const {
+        size_t u = static_cast<size_t>(idx);
+        return std::string_view(seq_chars.data() + seq_off[u], seq_off[u + 1] - seq_off[u]);
+    }
 };
 
 namespace detail {
@@ -270,41 +250,45 @@ inline int cmp_il(const char* a, size_t la, const char* b, size_t lb) {
     return 0;
 }
 
-// Compact read-only open-addressing hash set for I/L-normalized target strings
+// Compact read-only open-addressing hash set for I/L-normalized target strings (interleaved 8-byte slots)
 struct FlatILSet {
-    std::vector<uint64_t> hashes;
-    std::vector<int32_t> indices; // -1 = empty
+    struct Slot {
+        uint32_t tag;
+        int32_t idx; // -1 = empty
+    };
+    std::vector<Slot> slots;
     size_t mask = 0;
     const std::vector<std::string>* strings = nullptr;
 
-    void build(const std::vector<std::string>& strs) {
+    void build(const std::vector<std::string>& strs, const std::vector<uint64_t>& pre_hashes) {
         strings = &strs;
         size_t cap = 16;
         while (cap < strs.size() * 2 + 8) cap <<= 1;
         mask = cap - 1;
-        hashes.assign(cap, 0ULL);
-        indices.assign(cap, -1);
+        slots.assign(cap, Slot{0U, -1});
         for (int32_t i = 0; i < static_cast<int32_t>(strs.size()); ++i) {
+            uint64_t h = pre_hashes[static_cast<size_t>(i)];
+            uint32_t tag = static_cast<uint32_t>(h ^ (h >> 32));
+            size_t slot = static_cast<size_t>(tag) & mask;
             const std::string& s = strs[static_cast<size_t>(i)];
-            uint64_t h = fnv1a_64(s);
-            size_t slot = static_cast<size_t>(h ^ (h >> 32)) & mask;
-            while (indices[slot] != -1) {
-                if (hashes[slot] == h && strs[static_cast<size_t>(indices[slot])] == s) break;
+            while (slots[slot].idx != -1) {
+                if (slots[slot].tag == tag && strs[static_cast<size_t>(slots[slot].idx)] == s) break;
                 slot = (slot + 1) & mask;
             }
-            if (indices[slot] == -1) {
-                hashes[slot] = h;
-                indices[slot] = i;
+            if (slots[slot].idx == -1) {
+                slots[slot].tag = tag;
+                slots[slot].idx = i;
             }
         }
     }
 
     inline bool contains_il(const char* s, size_t len, uint64_t h) const {
-        if (indices.empty()) return false;
-        size_t slot = static_cast<size_t>(h ^ (h >> 32)) & mask;
-        while (indices[slot] != -1) {
-            if (hashes[slot] == h) {
-                const std::string& ref = (*strings)[static_cast<size_t>(indices[slot])];
+        if (slots.empty()) return false;
+        uint32_t tag = static_cast<uint32_t>(h ^ (h >> 32));
+        size_t slot = static_cast<size_t>(tag) & mask;
+        while (slots[slot].idx != -1) {
+            if (slots[slot].tag == tag) {
+                const std::string& ref = (*strings)[static_cast<size_t>(slots[slot].idx)];
                 if (ref.size() == len && std::memcmp(ref.data(), s, len) == 0) return true;
             }
             slot = (slot + 1) & mask;
@@ -313,12 +297,13 @@ struct FlatILSet {
     }
 };
 
-// Exact same deterministic RNG sequence & result as generate_paired_decoys, zero heap churn
+// Deterministic Fisher-Yates interior-shuffled paired decoy generator, zero heap allocation in common case.
+// Writes m distinct I/L-collision-free decoys of length seq.size() contiguously into out_flat.
 inline bool generate_paired_decoys_fast(
     const std::string& seq,
     int m,
     const FlatILSet& forbidden,
-    std::string* out_decoys
+    char* out_flat
 ) {
     const size_t n = seq.size();
     if (n < 3 || m <= 0) return false;
@@ -341,17 +326,23 @@ inline bool generate_paired_decoys_fast(
     uint64_t seq_h = fnv1a_64(std::string_view(seq_il, n));
     uint64_t seed = seq_h ^ 0xA5A55A5A12345678ULL;
 
-    // Small local seen list (typically m <= 3)
-    uint64_t local_h[8];
+    const size_t cap_loc = static_cast<size_t>(m + 1);
+    const bool use_stack_loc = (cap_loc <= 8 && n <= 128);
+    uint64_t local_h_buf[8];
+    char local_c_buf[8 * 128];
     std::vector<uint64_t> local_h_vec;
-    std::vector<std::string> local_s;
-    local_s.reserve(static_cast<size_t>(m + 1));
-    local_h[0] = seq_h;
-    local_s.emplace_back(seq_il, n);
-    if (m + 1 > 8) {
-        local_h_vec.reserve(static_cast<size_t>(m + 1));
-        local_h_vec.push_back(seq_h);
+    std::vector<char> local_c_vec;
+    uint64_t* local_h = local_h_buf;
+    char* local_c = local_c_buf;
+    if (!use_stack_loc) {
+        local_h_vec.resize(cap_loc);
+        local_c_vec.resize(cap_loc * n);
+        local_h = local_h_vec.data();
+        local_c = local_c_vec.data();
     }
+    local_h[0] = seq_h;
+    std::memcpy(local_c, seq_il, n);
+    size_t nloc = 1;
 
     for (int k = 0; k < m; ++k) {
         bool placed = false;
@@ -364,19 +355,17 @@ inline bool generate_paired_decoys_fast(
             normalize_il_buf(cand, n, cand_il);
             uint64_t ch = fnv1a_64(std::string_view(cand_il, n));
             bool dup = false;
-            const size_t nloc = local_s.size();
             for (size_t t = 0; t < nloc; ++t) {
-                uint64_t lh = (m + 1 <= 8) ? local_h[t] : local_h_vec[t];
-                if (lh == ch && std::memcmp(local_s[t].data(), cand_il, n) == 0) {
+                if (local_h[t] == ch && std::memcmp(local_c + t * n, cand_il, n) == 0) {
                     dup = true;
                     break;
                 }
             }
             if (!dup && !forbidden.contains_il(cand_il, n, ch)) {
-                if (m + 1 <= 8) local_h[nloc] = ch;
-                else local_h_vec.push_back(ch);
-                local_s.emplace_back(cand_il, n);
-                out_decoys[k].assign(cand, n);
+                local_h[nloc] = ch;
+                std::memcpy(local_c + nloc * n, cand_il, n);
+                ++nloc;
+                std::memcpy(out_flat + static_cast<size_t>(k) * n, cand, n);
                 placed = true;
                 break;
             }
@@ -400,7 +389,6 @@ inline DigestDB build_digest_db(
     bool var_pala,
     int max_var_mods,
     bool static_carbam_c,
-    bool tryptic_digest,
     int n_threads = 0
 ) {
     const auto& aa = aa_mass_table(static_carbam_c);
@@ -415,7 +403,7 @@ inline DigestDB build_digest_db(
     int nt = 1;
 #endif
 
-    // Canonicalize protein order by name so FASTA row permutation is 100% invariant!
+    // Canonicalize protein order by name so FASTA row permutation is 100% invariant
     std::vector<size_t> order(prot_names.size());
     for (size_t i = 0; i < order.size(); ++i) order[i] = i;
     std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
@@ -424,7 +412,7 @@ inline DigestDB build_digest_db(
     db.protein_names.reserve(order.size());
     for (size_t idx : order) db.protein_names.push_back(prot_names[idx]);
 
-    // Step 1: Parallel tryptic digestion partitioned into 64 hash shards (zero lock contention, exact dedup!)
+    // Step 1: Parallel tryptic digestion (plus intact admission for entries <= max_len) partitioned into 64 hash shards
     constexpr int N_SHARDS = 64;
     struct RawOcc {
         uint64_t hash;
@@ -448,7 +436,6 @@ inline DigestDB build_digest_db(
         auto& my_shards = tl_shards[static_cast<size_t>(tid)];
         std::vector<size_t> cuts;
         cuts.reserve(256);
-        int mm = tryptic_digest ? max_missed : 0;
 
 #ifdef _OPENMP
         #pragma omp for schedule(dynamic, 64)
@@ -458,17 +445,12 @@ inline DigestDB build_digest_db(
             const size_t n = seq.size();
             if (n < static_cast<size_t>(min_len)) continue;
             cuts.clear();
-            if (tryptic_digest) {
-                cuts.push_back(0);
-                for (size_t i = 0; i + 1 < n; ++i) {
-                    char c = seq[i];
-                    if ((c == 'K' || c == 'R') && seq[i + 1] != 'P') cuts.push_back(i + 1);
-                }
-                cuts.push_back(n);
-            } else {
-                cuts.push_back(0);
-                cuts.push_back(n);
+            cuts.push_back(0);
+            for (size_t i = 0; i + 1 < n; ++i) {
+                char c = seq[i];
+                if ((c == 'K' || c == 'R') && seq[i + 1] != 'P') cuts.push_back(i + 1);
             }
+            cuts.push_back(n);
             auto add_occ = [&](size_t s0, size_t s1, uint8_t mc) {
                 size_t len = s1 - s0;
                 if (len < static_cast<size_t>(min_len) || len > static_cast<size_t>(max_len) || len > 65535) return;
@@ -481,15 +463,15 @@ inline DigestDB build_digest_db(
                 my_shards[sh].push_back(RawOcc{h, pid, static_cast<uint32_t>(s0), static_cast<uint16_t>(len), mc});
             };
             for (size_t i = 0; i + 1 < cuts.size(); ++i) {
-                for (int mc = 0; mc <= mm; ++mc) {
+                for (int mc = 0; mc <= max_missed; ++mc) {
                     if (i + 1 + static_cast<size_t>(mc) >= cuts.size()) break;
                     add_occ(cuts[i], cuts[i + 1 + static_cast<size_t>(mc)], static_cast<uint8_t>(mc));
-                    if (i == 0 && tryptic_digest && seq[0] == 'M' && cuts[i + 1 + static_cast<size_t>(mc)] > 1) {
+                    if (i == 0 && seq[0] == 'M' && cuts[i + 1 + static_cast<size_t>(mc)] > 1) {
                         add_occ(1, cuts[i + 1 + static_cast<size_t>(mc)], static_cast<uint8_t>(mc));
                     }
                 }
             }
-            if (tryptic_digest && n <= static_cast<size_t>(max_len)) {
+            if (n <= static_cast<size_t>(max_len)) {
                 uint8_t n_int = static_cast<uint8_t>(std::min<size_t>(254, cuts.size() >= 2 ? cuts.size() - 2 : 0));
                 add_occ(0, n, n_int);
             }
@@ -498,6 +480,7 @@ inline DigestDB build_digest_db(
 
     // Step 2: Parallel per-shard deduplication (deterministic canonical raw_seq, min missed, sorted unique pids)
     struct PepAcc {
+        uint64_t il_hash = 0;
         std::string raw_seq;
         std::string il_seq;
         uint8_t missed = 255;
@@ -537,6 +520,7 @@ inline DigestDB build_digest_db(
             const std::string& sf = prot_seqs[order[static_cast<size_t>(first.pid)]];
             std::string_view svf(sf.data() + first.off, first.len);
             PepAcc pa;
+            pa.il_hash = first.hash;
             pa.raw_seq.assign(svf);
             pa.il_seq = normalize_il(svf);
             pa.missed = first.missed;
@@ -556,7 +540,7 @@ inline DigestDB build_digest_db(
         }
     }
 
-    // Flatten and canonically sort unique peptides by precomputed il_seq (parallel 20-bucket on first AA)
+    // Flatten and canonically sort unique peptides by precomputed il_seq (parallel 128-bucket on first AA)
     std::vector<PepAcc> accs;
     size_t n_uniq = 0;
     for (int sh = 0; sh < N_SHARDS; ++sh) n_uniq += shard_accs[static_cast<size_t>(sh)].size();
@@ -567,7 +551,6 @@ inline DigestDB build_digest_db(
         shard_accs[static_cast<size_t>(sh)].shrink_to_fit();
     }
 
-    // Bucket by first byte (0..127) for fast parallel lexicographical sort
     std::vector<std::vector<int32_t>> alpha_b(128);
     for (int32_t i = 0; i < static_cast<int32_t>(accs.size()); ++i) {
         unsigned char c = accs[static_cast<size_t>(i)].il_seq.empty() ? 0 : static_cast<unsigned char>(accs[static_cast<size_t>(i)].il_seq[0]);
@@ -592,28 +575,38 @@ inline DigestDB build_digest_db(
     }
 
     db.target_peps_il.reserve(n_uniq);
+    std::vector<uint64_t> target_hashes;
+    target_hashes.reserve(n_uniq);
     db.pep_prot_offsets.reserve(n_uniq + 1);
     db.pep_prot_offsets.push_back(0);
     for (int32_t old_id : pord) {
         auto& pa = accs[static_cast<size_t>(old_id)];
         db.target_peps_il.push_back(std::move(pa.il_seq));
+        target_hashes.push_back(pa.il_hash);
         for (int32_t pr : pa.prots) db.pep_prot_ids.push_back(pr);
         db.pep_prot_offsets.push_back(static_cast<int64_t>(db.pep_prot_ids.size()));
     }
 
     detail::FlatILSet forbidden_il;
-    forbidden_il.build(db.target_peps_il);
+    forbidden_il.build(db.target_peps_il, target_hashes);
 
-    // Step 3: Parallel paired-decoy generation + exact deterministic prefix-sum layout
+    // Step 3: Parallel paired-decoy generation into a single flat char arena + exact deterministic prefix-sum layout
     const int32_t n_u = static_cast<int32_t>(n_uniq);
     const bool has_var = (max_var_mods > 0 && (var_ox_m || var_phospho_sty || var_pala));
     const size_t stride_d = static_cast<size_t>(std::max(0, n_decoys_per_target));
-    std::vector<std::string> all_decoys(static_cast<size_t>(n_u) * stride_d);
+    std::vector<uint64_t> dec_char_offs(static_cast<size_t>(n_u) + 1, 0);
+    uint64_t tot_dec_chars = 0;
+    for (int32_t new_id = 0; new_id < n_u; ++new_id) {
+        dec_char_offs[static_cast<size_t>(new_id)] = tot_dec_chars;
+        tot_dec_chars += static_cast<uint64_t>(accs[static_cast<size_t>(pord[static_cast<size_t>(new_id)])].raw_seq.size()) * stride_d;
+    }
+    dec_char_offs[static_cast<size_t>(n_u)] = tot_dec_chars;
+    std::vector<char> decoy_chars(static_cast<size_t>(tot_dec_chars));
     std::vector<uint8_t> pair_ok(static_cast<size_t>(n_u), 0);
     std::vector<uint32_t> pf_counts(static_cast<size_t>(n_u), 0);
+    std::vector<double> base_masses(static_cast<size_t>(n_u), 0.0);
 
-    auto count_forms = [&](const std::string& s) -> uint32_t {
-        double base_m = compute_neutral_mass(s, aa);
+    auto count_forms = [&](std::string_view s, double base_m) -> uint32_t {
         if (base_m < 400.0 || base_m > 6000.0) return 0;
         uint32_t cnt = 1;
         if (!has_var) return cnt;
@@ -639,6 +632,7 @@ inline DigestDB build_digest_db(
         return cnt;
     };
 
+    const uint32_t mult_g = static_cast<uint32_t>(1 + n_decoys_per_target);
 #ifdef _OPENMP
     #pragma omp parallel for num_threads(nt) schedule(dynamic, 1024)
 #endif
@@ -650,39 +644,45 @@ inline DigestDB build_digest_db(
         } else {
             ok = detail::generate_paired_decoys_fast(
                 pa.raw_seq, n_decoys_per_target, forbidden_il,
-                all_decoys.data() + static_cast<size_t>(new_id) * stride_d
+                decoy_chars.data() + dec_char_offs[static_cast<size_t>(new_id)]
             );
         }
         if (ok) {
             pair_ok[static_cast<size_t>(new_id)] = 1;
-            uint32_t cf = count_forms(pa.raw_seq);
-            for (int k = 0; k < n_decoys_per_target; ++k) {
-                cf += count_forms(all_decoys[static_cast<size_t>(new_id) * stride_d + static_cast<size_t>(k)]);
-            }
-            pf_counts[static_cast<size_t>(new_id)] = cf;
+            double bm = compute_neutral_mass(pa.raw_seq, aa);
+            base_masses[static_cast<size_t>(new_id)] = bm;
+            // Every decoy is an exact AA permutation of pa.raw_seq, so mod-site multiplicity is identical
+            pf_counts[static_cast<size_t>(new_id)] = count_forms(pa.raw_seq, bm) * mult_g;
         }
     }
 
     std::vector<int32_t> pair_ids(static_cast<size_t>(n_u), -1);
     std::vector<size_t> pf_offs(static_cast<size_t>(n_u) + 1, 0);
+    std::vector<uint64_t> pair_char_offs(static_cast<size_t>(n_u) + 1, 0);
     int32_t cur_pair = 0;
     size_t cur_pf = 0;
+    uint64_t cur_seq_bytes = 0;
+    const size_t group_sz = static_cast<size_t>(1 + n_decoys_per_target);
     for (int32_t new_id = 0; new_id < n_u; ++new_id) {
         pf_offs[static_cast<size_t>(new_id)] = cur_pf;
+        pair_char_offs[static_cast<size_t>(new_id)] = cur_seq_bytes;
         if (pair_ok[static_cast<size_t>(new_id)]) {
             pair_ids[static_cast<size_t>(new_id)] = cur_pair++;
             cur_pf += pf_counts[static_cast<size_t>(new_id)];
+            cur_seq_bytes += static_cast<uint64_t>(accs[static_cast<size_t>(pord[static_cast<size_t>(new_id)])].raw_seq.size()) * group_sz;
         }
     }
     pf_offs[static_cast<size_t>(n_u)] = cur_pf;
+    pair_char_offs[static_cast<size_t>(n_u)] = cur_seq_bytes;
     db.n_pairs = cur_pair;
-    const size_t group_sz = static_cast<size_t>(1 + n_decoys_per_target);
-    db.sequences.resize(static_cast<size_t>(cur_pair) * group_sz);
+    const size_t n_seqs_tot = static_cast<size_t>(cur_pair) * group_sz;
+    db.seq_off.resize(n_seqs_tot + 1, 0);
+    db.seq_off[n_seqs_tot] = cur_seq_bytes;
+    db.seq_chars.resize(static_cast<size_t>(cur_seq_bytes));
     db.peptidoforms.resize(cur_pf);
 
-    auto emit_into = [&](int32_t seq_idx, const std::string& s, int32_t pair_id, int32_t decoy_rank,
+    auto emit_into = [&](int32_t seq_idx, std::string_view s, double base_m, int32_t pair_id, int32_t decoy_rank,
                          int32_t orig_pep_id, uint8_t missed, size_t& wp) {
-        double base_m = compute_neutral_mass(s, aa);
         if (base_m < 400.0 || base_m > 6000.0) return;
         Peptidoform pf{};
         pf.seq_idx = seq_idx;
@@ -733,19 +733,29 @@ inline DigestDB build_digest_db(
     for (int32_t new_id = 0; new_id < n_u; ++new_id) {
         if (!pair_ok[static_cast<size_t>(new_id)]) continue;
         int32_t pid = pair_ids[static_cast<size_t>(new_id)];
-        auto& pa = accs[static_cast<size_t>(pord[static_cast<size_t>(new_id)])];
+        const auto& pa = accs[static_cast<size_t>(pord[static_cast<size_t>(new_id)])];
+        const size_t slen = pa.raw_seq.size();
+        const double bm = base_masses[static_cast<size_t>(new_id)];
         size_t sbase = static_cast<size_t>(pid) * group_sz;
+        uint64_t cbase = pair_char_offs[static_cast<size_t>(new_id)];
         size_t wp = pf_offs[static_cast<size_t>(new_id)];
-        db.sequences[sbase] = pa.raw_seq;
-        emit_into(static_cast<int32_t>(sbase), db.sequences[sbase], pid, 0, new_id, pa.missed, wp);
+
+        db.seq_off[sbase] = cbase;
+        std::memcpy(db.seq_chars.data() + cbase, pa.raw_seq.data(), slen);
+        emit_into(static_cast<int32_t>(sbase), std::string_view(db.seq_chars.data() + cbase, slen), bm, pid, 0, new_id, pa.missed, wp);
+        const char* dsrc = decoy_chars.data() + dec_char_offs[static_cast<size_t>(new_id)];
         for (int k = 0; k < n_decoys_per_target; ++k) {
             size_t ds = sbase + 1 + static_cast<size_t>(k);
-            db.sequences[ds] = std::move(all_decoys[static_cast<size_t>(new_id) * stride_d + static_cast<size_t>(k)]);
-            emit_into(static_cast<int32_t>(ds), db.sequences[ds], pid, k + 1, new_id, pa.missed, wp);
+            uint64_t dc = cbase + static_cast<uint64_t>(k + 1) * slen;
+            db.seq_off[ds] = dc;
+            std::memcpy(db.seq_chars.data() + dc, dsrc + static_cast<size_t>(k) * slen, slen);
+            emit_into(static_cast<int32_t>(ds), std::string_view(db.seq_chars.data() + dc, slen), bm, pid, k + 1, new_id, pa.missed, wp);
         }
     }
+    decoy_chars.clear();
+    decoy_chars.shrink_to_fit();
 
-    // Step 4: Parallel bucket sort of peptidoforms by neutral_mass (exact deterministic order)
+    // Step 4: Parallel bucket count, scatter, and sort of peptidoforms by neutral_mass (exact deterministic order)
     auto pf_cmp = [](const Peptidoform& a, const Peptidoform& b) {
         if (a.neutral_mass != b.neutral_mass) return a.neutral_mass < b.neutral_mass;
         if (a.pair_id != b.pair_id) return a.pair_id < b.pair_id;
@@ -763,15 +773,50 @@ inline DigestDB build_digest_db(
         return b;
     };
     if (cur_pf > 65536 && nt > 1) {
-        std::vector<size_t> bcnt(N_MB, 0);
-        for (size_t i = 0; i < cur_pf; ++i) ++bcnt[static_cast<size_t>(mass_bin(db.peptidoforms[i].neutral_mass))];
+        std::vector<size_t> tl_bcnt(static_cast<size_t>(nt) * N_MB, 0);
+        const size_t chunk = (cur_pf + static_cast<size_t>(nt) - 1) / static_cast<size_t>(nt);
+#ifdef _OPENMP
+        #pragma omp parallel num_threads(nt)
+#endif
+        {
+#ifdef _OPENMP
+            int tid = omp_get_thread_num();
+#else
+            int tid = 0;
+#endif
+            size_t lo = static_cast<size_t>(tid) * chunk;
+            size_t hi = std::min(cur_pf, lo + chunk);
+            size_t* cnt = tl_bcnt.data() + static_cast<size_t>(tid) * N_MB;
+            for (size_t i = lo; i < hi; ++i) ++cnt[static_cast<size_t>(mass_bin(db.peptidoforms[i].neutral_mass))];
+        }
         std::vector<size_t> boff(N_MB + 1, 0);
-        for (int b = 0; b < N_MB; ++b) boff[static_cast<size_t>(b + 1)] = boff[static_cast<size_t>(b)] + bcnt[static_cast<size_t>(b)];
-        std::vector<size_t> bpos = boff;
+        std::vector<size_t> tl_bpos(static_cast<size_t>(nt) * N_MB, 0);
+        size_t run_off = 0;
+        for (int b = 0; b < N_MB; ++b) {
+            boff[static_cast<size_t>(b)] = run_off;
+            for (int t = 0; t < nt; ++t) {
+                tl_bpos[static_cast<size_t>(t) * N_MB + static_cast<size_t>(b)] = run_off;
+                run_off += tl_bcnt[static_cast<size_t>(t) * N_MB + static_cast<size_t>(b)];
+            }
+        }
+        boff[N_MB] = run_off;
         std::vector<Peptidoform> sorted_pf(cur_pf);
-        for (size_t i = 0; i < cur_pf; ++i) {
-            int b = mass_bin(db.peptidoforms[i].neutral_mass);
-            sorted_pf[bpos[static_cast<size_t>(b)]++] = db.peptidoforms[i];
+#ifdef _OPENMP
+        #pragma omp parallel num_threads(nt)
+#endif
+        {
+#ifdef _OPENMP
+            int tid = omp_get_thread_num();
+#else
+            int tid = 0;
+#endif
+            size_t lo = static_cast<size_t>(tid) * chunk;
+            size_t hi = std::min(cur_pf, lo + chunk);
+            size_t* pos = tl_bpos.data() + static_cast<size_t>(tid) * N_MB;
+            for (size_t i = lo; i < hi; ++i) {
+                int b = mass_bin(db.peptidoforms[i].neutral_mass);
+                sorted_pf[pos[static_cast<size_t>(b)]++] = db.peptidoforms[i];
+            }
         }
         db.peptidoforms.swap(sorted_pf);
         sorted_pf.clear();
@@ -791,8 +836,73 @@ inline DigestDB build_digest_db(
         std::sort(db.peptidoforms.begin(), db.peptidoforms.end(), pf_cmp);
     }
 
+    // Step 5: Parallel pack of sorted_masses, 16-byte PfFast, and contiguous sorted-mass pf_seq_chars
     db.sorted_masses.resize(cur_pf);
-    for (size_t i = 0; i < cur_pf; ++i) db.sorted_masses[i] = db.peptidoforms[i].neutral_mass;
+    db.pf_fast.resize(cur_pf);
+    const size_t n_blk = static_cast<size_t>(std::min<int>(nt, std::max(1, static_cast<int>(cur_pf / 16384))));
+    const size_t b_chunk = (cur_pf + n_blk - 1) / n_blk;
+    std::vector<uint64_t> blk_bytes(n_blk + 1, 0);
+#ifdef _OPENMP
+    #pragma omp parallel for num_threads(static_cast<int>(n_blk)) schedule(static)
+#endif
+    for (size_t bi = 0; bi < n_blk; ++bi) {
+        size_t lo = bi * b_chunk;
+        size_t hi = std::min(cur_pf, lo + b_chunk);
+        uint64_t sum = 0;
+        for (size_t i = lo; i < hi; ++i) {
+            int32_t si = db.peptidoforms[i].seq_idx;
+            sum += db.seq_off[static_cast<size_t>(si) + 1] - db.seq_off[static_cast<size_t>(si)];
+        }
+        blk_bytes[bi + 1] = sum;
+    }
+    for (size_t bi = 1; bi <= n_blk; ++bi) blk_bytes[bi] += blk_bytes[bi - 1];
+    db.pf_seq_chars.resize(static_cast<size_t>(blk_bytes[n_blk]));
+#ifdef _OPENMP
+    #pragma omp parallel for num_threads(static_cast<int>(n_blk)) schedule(static)
+#endif
+    for (size_t bi = 0; bi < n_blk; ++bi) {
+        size_t lo = bi * b_chunk;
+        size_t hi = std::min(cur_pf, lo + b_chunk);
+        uint64_t wp = blk_bytes[bi];
+        for (size_t i = lo; i < hi; ++i) {
+            const Peptidoform& pf = db.peptidoforms[i];
+            db.sorted_masses[i] = pf.neutral_mass;
+            std::string_view sv = db.seq_view(pf.seq_idx);
+            size_t slen = sv.size();
+            std::memcpy(db.pf_seq_chars.data() + wp, sv.data(), slen);
+            PfFast ff{};
+            ff.seq_off = wp;
+            ff.seq_len = static_cast<uint8_t>(std::min<size_t>(255, slen));
+            ff.n_mods = pf.n_mods;
+            ff.mod_pos[0] = pf.mod_pos[0];
+            ff.mod_pos[1] = pf.mod_pos[1];
+            ff.mod_type[0] = pf.mod_type[0];
+            ff.mod_type[1] = pf.mod_type[1];
+            uint8_t nps = 0;
+            uint8_t hcm = 0;
+            for (uint8_t m = 0; m < pf.n_mods; ++m) {
+                int mp = static_cast<int>(pf.mod_pos[m]);
+                if (mp == static_cast<int>(slen) - 1) hcm = 1;
+                if (pf.mod_type[m] == 2 && mp >= 0 && mp < static_cast<int>(slen) && (sv[static_cast<size_t>(mp)] == 'S' || sv[static_cast<size_t>(mp)] == 'T')) {
+                    ++nps;
+                }
+            }
+            ff.n_phos_st = nps;
+            ff.has_cterm_mod = hcm;
+            db.pf_fast[i] = ff;
+            wp += slen;
+        }
+    }
+
+    // Coarse 1-Da index into sorted_masses for fast range bracketing
+    const size_t n_mbins = static_cast<size_t>(DigestDB::MASS_BIN_HI - DigestDB::MASS_BIN_LO);
+    db.mass_bin_off.resize(n_mbins + 1, static_cast<int64_t>(cur_pf));
+    size_t mp_cur = 0;
+    for (size_t b = 0; b <= n_mbins; ++b) {
+        double edge = static_cast<double>(DigestDB::MASS_BIN_LO + static_cast<int>(b));
+        while (mp_cur < cur_pf && db.sorted_masses[mp_cur] < edge) ++mp_cur;
+        db.mass_bin_off[b] = static_cast<int64_t>(mp_cur);
+    }
     return db;
 }
 
@@ -806,7 +916,7 @@ inline DigestDB build_digest_db(
 //   [200..205) 5-bin positional Krokhin hydrophobicity sum
 //   [205..241) 6x6 hydrophobicity-class dipeptide counts
 //   [241..257) 16 global length, hydrophobicity, and amphipathic helical-moment terms
-inline void featurize_peptides_rt_seq(const std::vector<std::string>& seqs, double* out) {
+inline void featurize_peptides_rt_seq(const std::vector<std::string>& seqs, double* out, int n_threads = 0) {
     static const std::array<int8_t, 128> lut = []() {
         std::array<int8_t, 128> t{};
         t.fill(-1);
@@ -829,10 +939,30 @@ inline void featurize_peptides_rt_seq(const std::vector<std::string>& seqs, doub
     };
     static constexpr int FEAT_DIM = 257;
     static constexpr double ANG_STEP = 100.0 * 3.14159265358979323846 / 180.0;
+    static const std::array<double, 128> cos_tbl = []() {
+        std::array<double, 128> t{};
+        for (size_t j = 0; j < 128; ++j) t[j] = std::cos(static_cast<double>(j) * ANG_STEP);
+        return t;
+    }();
+    static const std::array<double, 128> sin_tbl = []() {
+        std::array<double, 128> t{};
+        for (size_t j = 0; j < 128; ++j) t[j] = std::sin(static_cast<double>(j) * ANG_STEP);
+        return t;
+    }();
     const size_t n = seqs.size();
     std::memset(out, 0, n * FEAT_DIM * sizeof(double));
+#ifdef _OPENMP
+    int nt = (n >= 256) ? (n_threads > 0 ? n_threads : omp_get_max_threads()) : 1;
+    #pragma omp parallel num_threads(nt) if(nt > 1)
+#else
+    (void)n_threads;
+#endif
+    {
     int8_t arr_buf[128];
     std::vector<int8_t> arr_heap;
+#ifdef _OPENMP
+    #pragma omp for schedule(static)
+#endif
     for (size_t i = 0; i < n; ++i) {
         const std::string& s = seqs[i];
         const size_t L = s.size();
@@ -858,9 +988,14 @@ inline void featurize_peptides_rt_seq(const std::vector<std::string>& seqs, doub
             s_kd += kd_vec[a];
             if (r > 0.0) s_pos += r;
             else if (r < 0.0) s_neg += r;
-            double ang = static_cast<double>(j) * ANG_STEP;
-            c_sum += r * std::cos(ang);
-            sn_sum += r * std::sin(ang);
+            if (j < 128) {
+                c_sum += r * cos_tbl[j];
+                sn_sum += r * sin_tbl[j];
+            } else {
+                double ang = static_cast<double>(j) * ANG_STEP;
+                c_sum += r * std::cos(ang);
+                sn_sum += r * std::sin(ang);
+            }
             b_sum += ((j & 1) == 0) ? r : -r;
             if (j > 0) {
                 adj_rc += prev_rc * r;
@@ -911,6 +1046,7 @@ inline void featurize_peptides_rt_seq(const std::vector<std::string>& seqs, doub
         row[254] = std::abs(b_sum);
         row[255] = adj_rc;
         row[256] = adj_rc * inv_L;
+    }
     }
 }
 

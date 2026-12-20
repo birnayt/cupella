@@ -122,6 +122,12 @@ inline double parse_double(std::string_view sv, double fallback = 0.0) {
     return v;
 }
 
+inline bool is_hex_prefix(const char* p, const char* lim) {
+    while (p < lim && std::isspace(static_cast<unsigned char>(*p))) ++p;
+    if (p < lim && (*p == '+' || *p == '-')) ++p;
+    return (p + 1 < lim && p[0] == '0' && (p[1] == 'x' || p[1] == 'X'));
+}
+
 inline int32_t parse_int(std::string_view sv, int32_t fallback = 0) {
     if (sv.empty()) return fallback;
     char buf[64];
@@ -320,11 +326,6 @@ inline void parse_one_spectrum(
     }
 }
 
-inline bool is_hex_literal(const char* p, const char* lim) noexcept {
-    if (p < lim && (*p == '+' || *p == '-')) ++p;
-    return (p + 1 < lim && p[0] == '0' && (p[1] == 'x' || p[1] == 'X'));
-}
-
 } // namespace detail
 
 inline SpectraRun read_mzml(const std::string& path, int n_threads = 0) {
@@ -514,7 +515,7 @@ inline SpectraRun read_mgf(const std::string& path) {
                 const char* p = line.c_str() + first + 8;
                 const char* lim = line.c_str() + last;
                 while (p < lim && (*p == ' ' || *p == '\t')) ++p;
-                if (detail::is_hex_literal(p, lim)) {
+                if (detail::is_hex_prefix(p, lim)) {
                     throw std::runtime_error("Hex PEPMASS not allowed in MGF at line " + std::to_string(line_no));
                 }
                 char* end1 = nullptr;
@@ -529,7 +530,7 @@ inline SpectraRun read_mgf(const std::string& path) {
                     const char* p2 = end1;
                     while (p2 < lim && (*p2 == ' ' || *p2 == '\t')) ++p2;
                     if (p2 < lim) {
-                        if (detail::is_hex_literal(p2, lim)) {
+                        if (detail::is_hex_prefix(p2, lim)) {
                             throw std::runtime_error("Hex PEPMASS intensity not allowed in MGF at line " + std::to_string(line_no));
                         }
                         char* end2 = nullptr;
@@ -561,7 +562,7 @@ inline SpectraRun read_mgf(const std::string& path) {
                 }
                 const char* p = line.c_str() + first;
                 const char* lim = line.c_str() + last;
-                if (detail::is_hex_literal(p, lim)) {
+                if (detail::is_hex_prefix(p, lim)) {
                     throw std::runtime_error("Hex peak m/z not allowed in MGF at line " + std::to_string(line_no));
                 }
                 char* end1 = nullptr;
@@ -571,13 +572,12 @@ inline SpectraRun read_mgf(const std::string& path) {
                 }
                 const char* p2 = end1;
                 while (p2 < lim && (*p2 == ' ' || *p2 == '\t')) ++p2;
-                if (detail::is_hex_literal(p2, lim)) {
+                if (detail::is_hex_prefix(p2, lim)) {
                     throw std::runtime_error("Hex peak intensity not allowed in MGF at line " + std::to_string(line_no));
                 }
                 char* end2 = nullptr;
                 double inten = std::strtod(p2, &end2);
-                constexpr double MAX_F32 = static_cast<double>(std::numeric_limits<float>::max());
-                if (end2 == p2 || end2 > lim || !std::isfinite(inten) || inten < 0.0 || inten > MAX_F32) {
+                if (end2 == p2 || end2 > lim || !std::isfinite(inten) || inten < 0.0) {
                     throw std::runtime_error("Invalid peak intensity in MGF at line " + std::to_string(line_no));
                 }
                 if (end2 < lim) {
@@ -598,11 +598,12 @@ inline SpectraRun read_mgf(const std::string& path) {
                         }
                     }
                 }
+                if (inten > static_cast<double>(std::numeric_limits<float>::max())) {
+                    throw std::runtime_error("MGF peak intensity overflows float32 at line " + std::to_string(line_no));
+                }
                 if (inten > 0.0) {
-                    float fi = static_cast<float>(inten);
-                    if (fi > 0.0f) {
-                        peaks.emplace_back(m, fi);
-                    }
+                    const float fi = static_cast<float>(inten);
+                    if (fi > 0.0f) peaks.emplace_back(m, fi);
                 }
             }
         }

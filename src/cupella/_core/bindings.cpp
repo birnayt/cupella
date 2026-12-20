@@ -8,6 +8,19 @@
 #include "ptm_core.hpp"
 #include "lib_core.hpp"
 #include <cstring>
+#include <cctype>
+#include <charconv>
+#include <cstdlib>
+#include <string_view>
+#ifdef __unix__
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 namespace py = pybind11;
 using namespace cupella;
@@ -303,66 +316,17 @@ static py::dict dia_hits_to_packed_dict(const std::vector<DiaPeakHit>& hits, dou
     py::array_t<float> frag_med_ppm(sn), frag_mad_ppm(sn), ms1_ppm(sn), ms1_area(sn), xic_area(sn);
     py::array_t<float> frag_areas({sn, py::ssize_t(12)});
     py::array_t<float> X_base({sn, kDiaPackedNFeat});
-
-    int32_t* p_pi = prec_idx.mutable_data();
-    int32_t* p_pr = peak_rank.mutable_data();
-    int32_t* p_as = apex_scan_idx.mutable_data();
-    float* p_rt = rt_apex.mutable_data();
-    float* p_fw = fwhm_scans.mutable_data();
-    uint8_t* p_is = is_staggered.mutable_data();
-    double* p_rs = rank_score.mutable_data();
-    float* p_fmp = frag_med_ppm.mutable_data();
-    float* p_fma = frag_mad_ppm.mutable_data();
-    float* p_mp = ms1_ppm.mutable_data();
-    float* p_ma = ms1_area.mutable_data();
-    float* p_xa = xic_area.mutable_data();
-    float* p_fa = frag_areas.mutable_data();
-    float* p_X = X_base.mutable_data();
     const double inv_ms2 = 1.0 / std::max(1.0, ms2_tol_ppm);
     const double inv_ms1 = 1.0 / std::max(1.0, ms1_sig_ppm);
-    auto sf = [](double v) noexcept -> float {
-        return std::isfinite(v) ? static_cast<float>(v) : 0.0f;
-    };
-
     for (size_t i = 0; i < n; ++i) {
-        const auto& h = hits[i];
-        p_pi[i] = h.prec_idx; p_pr[i] = h.peak_rank; p_as[i] = h.apex_scan_idx;
-        p_rt[i] = h.rt_apex; p_fw[i] = h.fwhm_scans; p_is[i] = h.is_staggered;
-        p_rs[i] = std::isfinite(h.rank_score) ? h.rank_score : 0.0;
-        p_fmp[i] = sf(h.frag_med_ppm); p_fma[i] = sf(h.frag_mad_ppm);
-        p_mp[i] = sf(h.ms1_ppm); p_ma[i] = sf(h.ms1_area); p_xa[i] = sf(h.xic_area);
-        std::memcpy(p_fa + i * 12, h.frag_areas, 12 * sizeof(float));
-        float* row = p_X + i * static_cast<size_t>(kDiaPackedNFeat);
-        int c = 0;
-        row[c++] = sf(h.lib_cos); row[c++] = sf(h.lib_nsa); row[c++] = sf(h.lib_cos_demux); row[c++] = sf(h.lib_cos_lin_demux);
-        row[c++] = sf(h.lib_cos_log_demux); row[c++] = sf(h.lib_pearson_demux); row[c++] = sf(h.lib_cos_no_top1);
-        row[c++] = sf(h.lib_cos_clipped); row[c++] = sf(h.lib_spearman); row[c++] = sf(h.lib_cos_coel);
-        row[c++] = sf(h.n_frag_matched); row[c++] = sf(h.n_frag_demux); row[c++] = sf(h.n_frag_apex_both); row[c++] = sf(h.frac_frag_demux);
-        row[c++] = sf(h.matched_lib_frac_raw); row[c++] = sf(h.matched_lib_frac_demux); row[c++] = sf(h.n_top3_demux); row[c++] = sf(h.top_frag_rank_match);
-        row[c++] = sf(h.stag_area_ratio); row[c++] = sf(h.stag_med_ratio); row[c++] = sf(h.stag_spec_cos);
-        row[c++] = sf(h.stag_log_ratio_mad); row[c++] = sf(h.stag_trace_corr); row[c++] = sf(h.stag_demux_frac);
-        row[c++] = sf(h.coelute_med); row[c++] = sf(h.coelute_mean); row[c++] = sf(h.coel_p_wmean); row[c++] = sf(h.coel_p_med);
-        row[c++] = sf(h.coel_p_top3); row[c++] = sf(h.coel_p_raw_wmean); row[c++] = sf(h.coel_gauss_corr); row[c++] = sf(h.coel_peak_sym);
-        row[c++] = sf(h.apex_snr); row[c++] = sf(h.frag_bg_snr); row[c++] = sf(h.delta_apex_sm);
-        row[c++] = sf(h.poisson_ll); row[c++] = sf(h.idf_ll_raw); row[c++] = sf(h.idf_ll_demux); row[c++] = sf(h.idf_ll_w);
-        row[c++] = sf(h.frag_rms_err); row[c++] = sf(h.frag_w_abs_ppm);
-        row[c++] = sf(std::abs(h.frag_med_ppm) * inv_ms2); row[c++] = sf(h.frag_mad_ppm * inv_ms2); row[c++] = sf(h.frag_ppm_trace_std);
-        row[c++] = sf(h.ms1_iso_cos); row[c++] = sf(h.ms1_ms2_coelute); row[c++] = sf(h.ms1_iso_coelute); row[c++] = sf(h.ms1_m1_frac);
-        row[c++] = sf((h.ms1_area > 0.0) ? (std::abs(h.ms1_ppm) * inv_ms1) : 3.0);
-        row[c++] = sf(h.ms1_bg_snr); row[c++] = sf(std::log1p(std::max(0.0, h.xic_area))); row[c++] = sf(std::log1p(std::max(0.0, h.ms1_area)));
-        row[c++] = sf(h.xby_n_hit); row[c++] = sf(h.xby_frac); row[c++] = sf(h.xby_n_both); row[c++] = sf(h.xby_idf_ll);
-        row[c++] = sf(h.xby_hyperscore); row[c++] = sf(h.xby_series_cont); row[c++] = sf(h.xby_coel_p); row[c++] = sf(h.xby_gauss_corr);
-        row[c++] = sf(h.xby_ppm_rms); row[c++] = sf(h.xby_int_frac);
-        row[c++] = sf(h.lib_int_frac); row[c++] = sf(h.lib_log_ratio_mad); row[c++] = sf(h.frag_rt_disp);
-        row[c++] = sf(h.ms1_ms2_rt_diff); row[c++] = sf(h.ms1_ms2_area_ratio);
-        row[c++] = sf(h.nnls_frac); row[c++] = sf(h.nnls_cos); row[c++] = sf(h.nnls_interf_frac); row[c++] = sf(h.nnls_r2_gain); row[c++] = sf(h.nnls_n_comp);
-        row[c++] = sf(h.all_lib_cos_demux); row[c++] = sf(h.all_lib_cos_lin_demux); row[c++] = sf(h.all_lib_cos_log_demux);
-        row[c++] = sf(h.all_n_matched); row[c++] = sf(h.all_n_demux); row[c++] = sf(h.all_matched_lib_frac_demux);
-        row[c++] = sf(h.all_idf_dem); row[c++] = sf(h.all_idf_w); row[c++] = sf(h.all_coel_p_wmean); row[c++] = sf(h.all_frag_bg_snr); row[c++] = sf(h.all_w_abs_ppm);
-        row[c++] = sf(h.sec_n_demux); row[c++] = sf(h.sec_n_both); row[c++] = sf(h.sec_idf_dem); row[c++] = sf(h.sec_idf_w); row[c++] = sf(h.sec_coel_p); row[c++] = sf(h.sec_w_abs_ppm);
-        row[c++] = sf(h.ms1_ppm_trace_std); row[c++] = sf(h.ms1_iso_m1_err); row[c++] = sf(h.ms1_m0_frac_scans); row[c++] = sf(h.ms1_m1_frac_scans); row[c++] = sf(h.coel_apex_spec_cos);
-        row[c++] = sf(h.comp_n_unshared); row[c++] = sf(h.comp_frac_unshared); row[c++] = sf(h.comp_n_shared_stronger); row[c++] = sf(h.comp_score_gap);
-        row[c++] = sf(h.frag_mass_ll); row[c++] = sf(h.all_frag_mass_ll); row[c++] = sf(h.frag_tight_frac);
+        pack_dia_hit_row(
+            hits[i], i, inv_ms2, inv_ms1,
+            prec_idx.mutable_data(), peak_rank.mutable_data(), apex_scan_idx.mutable_data(),
+            rt_apex.mutable_data(), fwhm_scans.mutable_data(), is_staggered.mutable_data(),
+            rank_score.mutable_data(), frag_med_ppm.mutable_data(), frag_mad_ppm.mutable_data(),
+            ms1_ppm.mutable_data(), ms1_area.mutable_data(), xic_area.mutable_data(),
+            frag_areas.mutable_data(), X_base.mutable_data()
+        );
     }
     py::dict d;
     d["prec_idx"] = prec_idx; d["peak_rank"] = peak_rank; d["apex_scan_idx"] = apex_scan_idx;
@@ -374,6 +338,631 @@ static py::dict dia_hits_to_packed_dict(const std::vector<DiaPeakHit>& hits, dou
     d["X_base"] = X_base;
     return d;
 }
+
+static py::dict packed_chunks_to_dict(const std::vector<PackedDiaHits>& chunks, int n_threads) {
+    const size_t ns = chunks.size();
+    std::vector<size_t> off(ns + 1, 0);
+    for (size_t i = 0; i < ns; ++i) off[i + 1] = off[i] + chunks[i].n;
+    const size_t tot = off[ns];
+    const py::ssize_t sn = static_cast<py::ssize_t>(tot);
+    py::array_t<int32_t> prec_idx(sn), peak_rank(sn), apex_scan_idx(sn);
+    py::array_t<float> rt_apex(sn), fwhm_scans(sn);
+    py::array_t<uint8_t> is_staggered(sn);
+    py::array_t<double> rank_score(sn);
+    py::array_t<float> frag_med_ppm(sn), frag_mad_ppm(sn), ms1_ppm(sn), ms1_area(sn), xic_area(sn);
+    py::array_t<float> frag_areas({sn, py::ssize_t(12)});
+    py::array_t<float> X_base({sn, kDiaPackedNFeat});
+
+    if (tot > 0) {
+        int32_t* p_pi = prec_idx.mutable_data();
+        int32_t* p_pr = peak_rank.mutable_data();
+        int32_t* p_as = apex_scan_idx.mutable_data();
+        float* p_rt = rt_apex.mutable_data();
+        float* p_fw = fwhm_scans.mutable_data();
+        uint8_t* p_is = is_staggered.mutable_data();
+        double* p_rs = rank_score.mutable_data();
+        float* p_fmp = frag_med_ppm.mutable_data();
+        float* p_fma = frag_mad_ppm.mutable_data();
+        float* p_mp = ms1_ppm.mutable_data();
+        float* p_ma = ms1_area.mutable_data();
+        float* p_xa = xic_area.mutable_data();
+        float* p_fa = frag_areas.mutable_data();
+        float* p_X = X_base.mutable_data();
+        const size_t nf_col = static_cast<size_t>(kDiaPackedNFeat);
+        int nt = n_threads;
+#ifdef _OPENMP
+        if (nt <= 0) nt = omp_get_max_threads();
+        #pragma omp parallel for num_threads(nt) schedule(dynamic, 1) if(nt > 1 && tot >= 32768)
+#else
+        (void)n_threads; (void)nt;
+#endif
+        for (int64_t ii = 0; ii < static_cast<int64_t>(ns); ++ii) {
+            size_t i = static_cast<size_t>(ii);
+            const auto& c = chunks[i];
+            if (c.n == 0) continue;
+            size_t o = off[i];
+            std::memcpy(p_pi + o, c.prec_idx.data(), c.n * sizeof(int32_t));
+            std::memcpy(p_pr + o, c.peak_rank.data(), c.n * sizeof(int32_t));
+            std::memcpy(p_as + o, c.apex_scan_idx.data(), c.n * sizeof(int32_t));
+            std::memcpy(p_rt + o, c.rt_apex.data(), c.n * sizeof(float));
+            std::memcpy(p_fw + o, c.fwhm_scans.data(), c.n * sizeof(float));
+            std::memcpy(p_is + o, c.is_staggered.data(), c.n * sizeof(uint8_t));
+            std::memcpy(p_rs + o, c.rank_score.data(), c.n * sizeof(double));
+            std::memcpy(p_fmp + o, c.frag_med_ppm.data(), c.n * sizeof(float));
+            std::memcpy(p_fma + o, c.frag_mad_ppm.data(), c.n * sizeof(float));
+            std::memcpy(p_mp + o, c.ms1_ppm.data(), c.n * sizeof(float));
+            std::memcpy(p_ma + o, c.ms1_area.data(), c.n * sizeof(float));
+            std::memcpy(p_xa + o, c.xic_area.data(), c.n * sizeof(float));
+            std::memcpy(p_fa + o * 12, c.frag_areas.data(), c.n * 12 * sizeof(float));
+            std::memcpy(p_X + o * nf_col, c.X_base.data(), c.n * nf_col * sizeof(float));
+        }
+    }
+    py::dict d;
+    d["prec_idx"] = prec_idx; d["peak_rank"] = peak_rank; d["apex_scan_idx"] = apex_scan_idx;
+    d["rt_apex"] = rt_apex; d["fwhm_scans"] = fwhm_scans; d["is_staggered"] = is_staggered;
+    d["rank_score"] = rank_score;
+    d["frag_med_ppm"] = frag_med_ppm; d["frag_mad_ppm"] = frag_mad_ppm;
+    d["ms1_ppm"] = ms1_ppm; d["ms1_area"] = ms1_area; d["xic_area"] = xic_area;
+    d["frag_areas"] = frag_areas;
+    d["X_base"] = X_base;
+    return d;
+}
+
+namespace {
+
+inline std::string_view trim_sv(std::string_view s) noexcept {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\r')) s.remove_prefix(1);
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\r')) s.remove_suffix(1);
+    return s;
+}
+
+inline bool parse_double_sv(std::string_view sv, double& out) noexcept {
+    sv = trim_sv(sv);
+    if (sv.empty()) return false;
+    const char* b = sv.data();
+    const char* e = b + sv.size();
+    auto r = std::from_chars(b, e, out);
+    return (r.ec == std::errc() && r.ptr == e && std::isfinite(out));
+}
+
+inline bool parse_int_sv(std::string_view sv, int32_t& out) noexcept {
+    sv = trim_sv(sv);
+    if (sv.empty()) return false;
+    const char* b = sv.data();
+    const char* e = b + sv.size();
+    int64_t v = 0;
+    auto r = std::from_chars(b, e, v);
+    if (r.ec == std::errc() && r.ptr == e) { out = static_cast<int32_t>(v); return true; }
+    double dv = 0.0;
+    auto r2 = std::from_chars(b, e, dv);
+    if (r2.ec == std::errc() && r2.ptr == e && std::isfinite(dv) && std::floor(dv) == dv) {
+        out = static_cast<int32_t>(dv);
+        return true;
+    }
+    return false;
+}
+
+inline std::string strip_mod_seq_sv(std::string_view sv) {
+    std::string out;
+    out.reserve(sv.size());
+    int b_depth = 0, p_depth = 0;
+    for (char c : sv) {
+        if (c == '[') { ++b_depth; continue; }
+        if (c == ']' && b_depth > 0) { --b_depth; continue; }
+        if (c == '(') { ++p_depth; continue; }
+        if (c == ')' && p_depth > 0) { --p_depth; continue; }
+        if (b_depth > 0 || p_depth > 0 || c == '_') continue;
+        out.push_back(c);
+    }
+    return out;
+}
+
+struct SvChargeKey {
+    std::string_view mseq;
+    int32_t z;
+    bool operator==(const SvChargeKey& o) const noexcept { return z == o.z && mseq == o.mseq; }
+};
+
+struct SvChargeHash {
+    size_t operator()(const SvChargeKey& k) const noexcept {
+        size_t h = std::hash<std::string_view>{}(k.mseq);
+        return h ^ (static_cast<size_t>(k.z) * 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2));
+    }
+};
+
+struct ParsedFrag {
+    double fmz;
+    double fint_sort;
+    uint8_t ftype;
+    int16_t fnum;
+    uint8_t fz;
+};
+
+struct ParsedRun {
+    std::string_view mseq;
+    std::string_view strip;
+    std::string_view prot;
+    double pmz = 0.0;
+    double irt = 0.0;
+    int32_t z = 0;
+    bool has_strip = false;
+    bool has_prot = false;
+    uint32_t frag_start = 0;
+    uint32_t frag_count = 0;
+    uint16_t chunk_id = 0;
+    bool sorted = true;
+};
+
+struct MmapGuard {
+    const char* ptr = nullptr;
+    size_t len = 0;
+    int fd = -1;
+    ~MmapGuard() {
+#ifdef __unix__
+        if (ptr && len > 0) ::munmap(const_cast<char*>(ptr), len);
+        if (fd >= 0) ::close(fd);
+#endif
+    }
+};
+
+// Pure C++20 mmap parallel TSV library loader + decoy expansion.
+// Returns py::none() when file contains quotes or unexpected formatting so Python falls back cleanly.
+static py::object load_tsv_library_mmap_cpp(
+    const std::string& path,
+    int n_decoys_per_target,
+    int max_frags_per_prec,
+    int n_threads
+) {
+#ifndef __unix__
+    (void)path; (void)n_decoys_per_target; (void)max_frags_per_prec; (void)n_threads;
+    return py::none();
+#else
+    MmapGuard mg;
+    mg.fd = ::open(path.c_str(), O_RDONLY);
+    if (mg.fd < 0) throw std::runtime_error("Spectral library not found: " + path);
+    struct stat st{};
+    if (::fstat(mg.fd, &st) != 0) throw std::runtime_error("Cannot stat spectral library: " + path);
+    mg.len = static_cast<size_t>(st.st_size);
+    if (mg.len == 0) return py::none();
+    void* mp = ::mmap(nullptr, mg.len, PROT_READ, MAP_PRIVATE, mg.fd, 0);
+    if (mp == MAP_FAILED) return py::none();
+    mg.ptr = static_cast<const char*>(mp);
+    ::madvise(mp, mg.len, MADV_SEQUENTIAL);
+
+    // Quick header parse
+    const char* data = mg.ptr;
+    const size_t fsize = mg.len;
+    size_t h_end = 0;
+    while (h_end < fsize && data[h_end] != '\n') ++h_end;
+    std::string_view hdr(data, h_end);
+    if (!hdr.empty() && hdr.back() == '\r') hdr.remove_suffix(1);
+    if (hdr.find('"') != std::string_view::npos) return py::none();
+
+    std::unordered_map<std::string, int> col_map;
+    std::vector<std::string> hdr_cols;
+    {
+        size_t pos = 0;
+        int ci = 0;
+        while (true) {
+            size_t tab = hdr.find('\t', pos);
+            std::string_view tok = (tab == std::string_view::npos) ? hdr.substr(pos) : hdr.substr(pos, tab - pos);
+            std::string orig(tok);
+            std::string low = orig;
+            for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            col_map[low] = ci; // keep LAST occurrence to match Python dict comprehension
+            hdr_cols.push_back(std::move(orig));
+            ++ci;
+            if (tab == std::string_view::npos) break;
+            pos = tab + 1;
+        }
+    }
+    auto pick_opt = [&](std::initializer_list<const char*> opts) -> int {
+        for (const char* o : opts) {
+            auto it = col_map.find(o);
+            if (it != col_map.end()) return it->second;
+        }
+        return -1;
+    };
+    const int c_pmz = pick_opt({"precursormz", "precursor_mz"});
+    const int c_fmz = pick_opt({"productmz", "fragmentmz", "product_mz", "fragment_mz"});
+    const int c_fint = pick_opt({"libraryintensity", "relativeintensity", "library_intensity", "fragment_intensity"});
+    const int c_z = pick_opt({"precursorcharge", "precursor_charge", "charge"});
+    const int c_mseq = pick_opt({"modifiedpeptidesequence", "modifiedpeptide", "modified.sequence", "modified_sequence", "peptidesequence", "sequence"});
+    if (c_pmz < 0 || c_fmz < 0 || c_fint < 0 || c_z < 0 || c_mseq < 0) return py::none();
+    const int c_strip = pick_opt({"strippedpeptide", "peptidesequence"});
+    const int c_irt = pick_opt({"normalizedretentiontime", "tr_recalibrated", "irt", "rt"});
+    const int c_prot = pick_opt({"proteinid", "proteinname", "protein.ids", "uniprotid", "proteins", "protein"});
+    const int c_decoy = pick_opt({"decoy"});
+    const int c_ftype = pick_opt({"fragmenttype", "fragmentiontype", "fragment_type"});
+    const int c_fnum = pick_opt({"fragmentseriesnumber", "fragmentnumber", "fragment_number"});
+    const int c_fz = pick_opt({"fragmentcharge", "fragment_charge"});
+    int max_col = std::max({c_pmz, c_fmz, c_fint, c_z, c_mseq, c_strip, c_irt, c_prot, c_decoy, c_ftype, c_fnum, c_fz});
+
+    const size_t body_start = (h_end < fsize) ? (h_end + 1) : fsize;
+    if (body_start >= fsize || max_frags_per_prec <= 0) {
+        return py::none();
+    }
+
+    int nt = n_threads;
+#ifdef _OPENMP
+    if (nt <= 0) nt = omp_get_max_threads();
+#else
+    (void)n_threads;
+    nt = 1;
+#endif
+    const int n_chunks = (fsize - body_start >= 1024 * 1024) ? std::clamp(nt, 1, 64) : 1;
+    std::vector<size_t> c_off(static_cast<size_t>(n_chunks + 1), body_start);
+    c_off[static_cast<size_t>(n_chunks)] = fsize;
+    for (int k = 1; k < n_chunks; ++k) {
+        size_t pos = body_start + ((fsize - body_start) * static_cast<size_t>(k)) / static_cast<size_t>(n_chunks);
+        while (pos < fsize && data[pos] != '\n') ++pos;
+        if (pos < fsize) ++pos;
+        c_off[static_cast<size_t>(k)] = pos;
+    }
+
+    std::vector<std::vector<ParsedRun>> ch_runs(static_cast<size_t>(n_chunks));
+    std::vector<std::vector<ParsedFrag>> ch_frags(static_cast<size_t>(n_chunks));
+    std::vector<uint8_t> ch_fail(static_cast<size_t>(n_chunks), 0);
+
+    bool need_fallback = false;
+    {
+        py::gil_scoped_release rel;
+#ifdef _OPENMP
+        #pragma omp parallel for num_threads(n_chunks) schedule(static) if(n_chunks > 1)
+#endif
+        for (int ck = 0; ck < n_chunks; ++ck) {
+            size_t p = c_off[static_cast<size_t>(ck)];
+            size_t pend = c_off[static_cast<size_t>(ck + 1)];
+            if (p >= pend) continue;
+            auto& runs = ch_runs[static_cast<size_t>(ck)];
+            auto& frags = ch_frags[static_cast<size_t>(ck)];
+            size_t est_rows = (pend - p) / 160 + 16;
+            frags.reserve(est_rows);
+            runs.reserve(est_rows / 8 + 16);
+            std::vector<std::string_view> fields(static_cast<size_t>(max_col + 1));
+
+            while (p < pend) {
+                const char* ls = data + p;
+                const char* nl = static_cast<const char*>(std::memchr(ls, '\n', pend - p));
+                size_t llen = nl ? static_cast<size_t>(nl - ls) : (pend - p);
+                p += nl ? (llen + 1) : llen;
+                if (llen > 0 && ls[llen - 1] == '\r') --llen;
+                if (llen == 0) continue;
+                // Fall back to Python parser on non-ASCII bytes so invalid UTF-8 raises UnicodeDecodeError cleanly
+                {
+                    bool non_ascii = false;
+                    for (size_t bi = 0; bi < llen; ++bi) {
+                        if (static_cast<unsigned char>(ls[bi]) >= 0x80U) { non_ascii = true; break; }
+                    }
+                    if (non_ascii) { ch_fail[static_cast<size_t>(ck)] = 1; break; }
+                }
+
+                // Split up to max_col
+                int fc = 0;
+                const char* cur = ls;
+                const char* lend = ls + llen;
+                while (cur <= lend && fc <= max_col) {
+                    const char* tb = static_cast<const char*>(std::memchr(cur, '\t', static_cast<size_t>(lend - cur)));
+                    size_t fl = tb ? static_cast<size_t>(tb - cur) : static_cast<size_t>(lend - cur);
+                    if (fl > 0 && cur[0] == '"') { ch_fail[static_cast<size_t>(ck)] = 1; break; }
+                    fields[static_cast<size_t>(fc++)] = std::string_view(cur, fl);
+                    if (!tb) break;
+                    cur = tb + 1;
+                }
+                if (ch_fail[static_cast<size_t>(ck)]) break;
+                if (fc <= max_col) { ch_fail[static_cast<size_t>(ck)] = 1; break; }
+
+                if (c_decoy >= 0) {
+                    int32_t dv = 0;
+                    if (!parse_int_sv(fields[static_cast<size_t>(c_decoy)], dv)) {
+                        ch_fail[static_cast<size_t>(ck)] = 1; break;
+                    }
+                    if (dv != 0) continue;
+                }
+                std::string_view mseq = fields[static_cast<size_t>(c_mseq)];
+                int32_t z = 0;
+                double fmz = 0.0, fint_s = 0.0;
+                if (!parse_int_sv(fields[static_cast<size_t>(c_z)], z) ||
+                    !parse_double_sv(fields[static_cast<size_t>(c_fmz)], fmz) ||
+                    !parse_double_sv(fields[static_cast<size_t>(c_fint)], fint_s)) {
+                    ch_fail[static_cast<size_t>(ck)] = 1; break;
+                }
+                uint8_t ftype = 2;
+                if (c_ftype >= 0) {
+                    auto ft = fields[static_cast<size_t>(c_ftype)];
+                    if (!ft.empty()) {
+                        char c0 = ft[0];
+                        if (c0 == 'b' || c0 == 'B') ftype = 0;
+                        else if (c0 == 'y' || c0 == 'Y') ftype = 1;
+                    }
+                }
+                int16_t fnum = 0;
+                if (c_fnum >= 0) {
+                    int32_t fnv = 0;
+                    if (!parse_int_sv(fields[static_cast<size_t>(c_fnum)], fnv)) {
+                        ch_fail[static_cast<size_t>(ck)] = 1; break;
+                    }
+                    fnum = static_cast<int16_t>(fnv);
+                }
+                uint8_t fz = 1;
+                if (c_fz >= 0) {
+                    int32_t fzv = 1;
+                    if (!parse_int_sv(fields[static_cast<size_t>(c_fz)], fzv)) {
+                        ch_fail[static_cast<size_t>(ck)] = 1; break;
+                    }
+                    fz = static_cast<uint8_t>(std::max<int32_t>(1, fzv));
+                }
+
+                if (!runs.empty() && runs.back().z == z && runs.back().mseq == mseq) {
+                    auto& prev = frags.back();
+                    if (!(prev.fint_sort > fint_s || (prev.fint_sort == fint_s && prev.fmz <= fmz))) {
+                        runs.back().sorted = false;
+                    }
+                    frags.push_back(ParsedFrag{fmz, fint_s, ftype, fnum, fz});
+                    runs.back().frag_count += 1;
+                } else {
+                    double pmz = 0.0, irt = 0.0;
+                    if (!parse_double_sv(fields[static_cast<size_t>(c_pmz)], pmz)) {
+                        ch_fail[static_cast<size_t>(ck)] = 1; break;
+                    }
+                    if (c_irt >= 0 && !parse_double_sv(fields[static_cast<size_t>(c_irt)], irt)) {
+                        ch_fail[static_cast<size_t>(ck)] = 1; break;
+                    }
+                    ParsedRun rr;
+                    rr.mseq = mseq;
+                    rr.z = z;
+                    rr.pmz = pmz;
+                    rr.irt = irt;
+                    if (c_strip >= 0) { rr.strip = fields[static_cast<size_t>(c_strip)]; rr.has_strip = true; }
+                    if (c_prot >= 0) { rr.prot = fields[static_cast<size_t>(c_prot)]; rr.has_prot = true; }
+                    rr.frag_start = static_cast<uint32_t>(frags.size());
+                    rr.frag_count = 1;
+                    rr.chunk_id = static_cast<uint16_t>(ck);
+                    rr.sorted = true;
+                    frags.push_back(ParsedFrag{fmz, fint_s, ftype, fnum, fz});
+                    runs.push_back(rr);
+                }
+            }
+        }
+        for (int ck = 0; ck < n_chunks; ++ck) {
+            if (ch_fail[static_cast<size_t>(ck)]) { need_fallback = true; break; }
+        }
+    }
+    if (need_fallback) return py::none();
+
+    // Merge all runs across chunks (deduplicating split boundary runs & any interleaved runs)
+    BuiltDecoyLib built;
+    std::vector<std::string> tgt_mseq, tgt_prot;
+    bool empty_after_decoy = false;
+    {
+        py::gil_scoped_release rel;
+        size_t tot_runs = 0;
+        for (int ck = 0; ck < n_chunks; ++ck) tot_runs += ch_runs[static_cast<size_t>(ck)].size();
+        if (tot_runs == 0) {
+            empty_after_decoy = true;
+        } else {
+            struct Group {
+                ParsedRun head;
+                std::vector<std::pair<uint16_t, std::pair<uint32_t, uint32_t>>> extra;
+                bool all_sorted = true;
+            };
+            std::vector<Group> groups;
+            groups.reserve(tot_runs);
+            std::unordered_map<SvChargeKey, size_t, SvChargeHash> gmap;
+            gmap.reserve(tot_runs * 2 + 16);
+
+            for (int ck = 0; ck < n_chunks; ++ck) {
+                for (const auto& rr : ch_runs[static_cast<size_t>(ck)]) {
+                    SvChargeKey key{rr.mseq, rr.z};
+                    auto [it, ins] = gmap.emplace(key, groups.size());
+                    if (ins) {
+                        groups.push_back(Group{rr, {}, rr.sorted});
+                    } else {
+                        auto& g = groups[it->second];
+                        g.extra.emplace_back(rr.chunk_id, std::make_pair(rr.frag_start, rr.frag_count));
+                        g.all_sorted = false;
+                    }
+                }
+            }
+            const size_t ng = groups.size();
+            // Sort canonically by f"{mseq}_{z}" (exact match to library.py!)
+            auto cmp_key = [&](size_t a, size_t b) {
+                const auto& ga = groups[a].head;
+                const auto& gb = groups[b].head;
+                if (ga.mseq == gb.mseq) {
+                    char ba[24], bb[24];
+                    auto ra = std::to_chars(ba, ba + 24, ga.z);
+                    auto rb = std::to_chars(bb, bb + 24, gb.z);
+                    return std::string_view(ba, static_cast<size_t>(ra.ptr - ba)) < std::string_view(bb, static_cast<size_t>(rb.ptr - bb));
+                }
+                // Compare ga.mseq + "_" + str(ga.z) vs gb.mseq + "_" + str(gb.z)
+                const size_t na = ga.mseq.size(), nb = gb.mseq.size();
+                const size_t nm = std::min(na, nb);
+                int c = std::memcmp(ga.mseq.data(), gb.mseq.data(), nm);
+                if (c != 0) return c < 0;
+                char sa[32], sb[32];
+                sa[0] = '_'; sb[0] = '_';
+                auto ra = std::to_chars(sa + 1, sa + 32, ga.z);
+                auto rb = std::to_chars(sb + 1, sb + 32, gb.z);
+                std::string_view ta(sa, static_cast<size_t>(ra.ptr - sa));
+                std::string_view tb(sb, static_cast<size_t>(rb.ptr - sb));
+                auto get_ch = [](std::string_view m, std::string_view t, size_t idx) noexcept -> unsigned char {
+                    return static_cast<unsigned char>(idx < m.size() ? m[idx] : t[idx - m.size()]);
+                };
+                const size_t la = na + ta.size(), lb = nb + tb.size();
+                for (size_t i = nm; i < std::min(la, lb); ++i) {
+                    unsigned char ca = get_ch(ga.mseq, ta, i);
+                    unsigned char cb = get_ch(gb.mseq, tb, i);
+                    if (ca != cb) return ca < cb;
+                }
+                return la < lb;
+            };
+            std::vector<size_t> g_ord(ng);
+            for (size_t i = 0; i < ng; ++i) g_ord[i] = i;
+            std::sort(g_ord.begin(), g_ord.end(), cmp_key);
+
+            std::vector<std::string> tgt_seq(ng);
+            tgt_mseq.resize(ng);
+            tgt_prot.resize(ng);
+            std::vector<double> tgt_pmz(ng), tgt_irt(ng);
+            std::vector<int32_t> tgt_z(ng);
+            std::vector<int64_t> tgt_foff(ng + 1, 0);
+            for (size_t i = 0; i < ng; ++i) {
+                const auto& g = groups[g_ord[i]];
+                size_t cnt = g.head.frag_count;
+                for (const auto& ex : g.extra) cnt += ex.second.second;
+                tgt_foff[i + 1] = tgt_foff[i] + static_cast<int64_t>(std::min<size_t>(cnt, static_cast<size_t>(max_frags_per_prec)));
+            }
+            const size_t tot_f = static_cast<size_t>(tgt_foff[ng]);
+            std::vector<double> tgt_fmz(tot_f);
+            std::vector<float> tgt_fint(tot_f);
+            std::vector<uint8_t> tgt_ftype(tot_f);
+            std::vector<int16_t> tgt_fnum(tot_f);
+            std::vector<uint8_t> tgt_fz(tot_f);
+
+#ifdef _OPENMP
+            #pragma omp parallel num_threads(nt) if(nt > 1 && ng >= 4096)
+#endif
+            {
+                std::vector<ParsedFrag> scratch;
+                scratch.reserve(32);
+#ifdef _OPENMP
+                #pragma omp for schedule(static)
+#endif
+                for (int64_t ii = 0; ii < static_cast<int64_t>(ng); ++ii) {
+                    size_t i = static_cast<size_t>(ii);
+                    const auto& g = groups[g_ord[i]];
+                    const auto& h = g.head;
+                    tgt_mseq[i].assign(h.mseq.data(), h.mseq.size());
+                    if (h.has_strip) tgt_seq[i].assign(h.strip.data(), h.strip.size());
+                    else tgt_seq[i] = strip_mod_seq_sv(h.mseq);
+                    if (h.has_prot) tgt_prot[i].assign(h.prot.data(), h.prot.size());
+                    else tgt_prot[i] = "UNKNOWN";
+                    tgt_pmz[i] = h.pmz;
+                    tgt_z[i] = h.z;
+                    tgt_irt[i] = h.irt;
+
+                    size_t dst = static_cast<size_t>(tgt_foff[i]);
+                    size_t keep = static_cast<size_t>(tgt_foff[i + 1] - tgt_foff[i]);
+                    const ParsedFrag* src_p = nullptr;
+                    if (g.extra.empty() && g.all_sorted) {
+                        src_p = ch_frags[h.chunk_id].data() + h.frag_start;
+                    } else {
+                        scratch.clear();
+                        const auto& vf0 = ch_frags[h.chunk_id];
+                        scratch.insert(scratch.end(), vf0.begin() + h.frag_start, vf0.begin() + h.frag_start + h.frag_count);
+                        for (const auto& ex : g.extra) {
+                            const auto& vfe = ch_frags[ex.first];
+                            scratch.insert(scratch.end(), vfe.begin() + ex.second.first, vfe.begin() + ex.second.first + ex.second.second);
+                        }
+                        std::stable_sort(scratch.begin(), scratch.end(), [](const ParsedFrag& a, const ParsedFrag& b) {
+                            if (a.fint_sort != b.fint_sort) return a.fint_sort > b.fint_sort;
+                            return a.fmz < b.fmz;
+                        });
+                        src_p = scratch.data();
+                    }
+                    for (size_t k = 0; k < keep; ++k) {
+                        tgt_fmz[dst + k] = src_p[k].fmz;
+                        tgt_fint[dst + k] = std::max(0.0f, static_cast<float>(src_p[k].fint_sort));
+                        tgt_ftype[dst + k] = src_p[k].ftype;
+                        tgt_fnum[dst + k] = src_p[k].fnum;
+                        tgt_fz[dst + k] = src_p[k].fz;
+                    }
+                }
+            }
+            built = expand_library_with_decoys(
+                tgt_seq, tgt_pmz.data(), tgt_z.data(), tgt_irt.data(),
+                tgt_foff.data(), tgt_fmz.data(), tgt_fint.data(),
+                tgt_ftype.data(), tgt_fnum.data(), tgt_fz.data(),
+                n_decoys_per_target, nt
+            );
+        }
+    }
+    if (empty_after_decoy) {
+        py::dict d;
+        d["empty"] = true;
+        return d;
+    }
+
+    // Build Python string lists directly with CPython C API (with NULL checks & cleanup on error)
+    const size_t n_tgt_u = tgt_mseq.size();
+    std::vector<PyObject*> py_tm(n_tgt_u, nullptr), py_tp(n_tgt_u, nullptr);
+    PyObject* l_pseq = nullptr;
+    PyObject* l_mseq = nullptr;
+    PyObject* l_prot = nullptr;
+    auto cleanup_and_throw = [&]() {
+        for (size_t k = 0; k < n_tgt_u; ++k) { Py_XDECREF(py_tm[k]); Py_XDECREF(py_tp[k]); }
+        Py_XDECREF(l_pseq); Py_XDECREF(l_mseq); Py_XDECREF(l_prot);
+        throw py::error_already_set();
+    };
+    for (size_t i = 0; i < n_tgt_u; ++i) {
+        py_tm[i] = PyUnicode_FromStringAndSize(tgt_mseq[i].data(), static_cast<Py_ssize_t>(tgt_mseq[i].size()));
+        if (!py_tm[i]) cleanup_and_throw();
+        py_tp[i] = PyUnicode_FromStringAndSize(tgt_prot[i].data(), static_cast<Py_ssize_t>(tgt_prot[i].size()));
+        if (!py_tp[i]) cleanup_and_throw();
+    }
+    const size_t n_out = built.pep_seq.size();
+    l_pseq = PyList_New(static_cast<Py_ssize_t>(n_out));
+    l_mseq = PyList_New(static_cast<Py_ssize_t>(n_out));
+    l_prot = PyList_New(static_cast<Py_ssize_t>(n_out));
+    if (!l_pseq || !l_mseq || !l_prot) cleanup_and_throw();
+    std::string tmp_s;
+    tmp_s.reserve(256);
+    for (size_t i = 0; i < n_out; ++i) {
+        const std::string& ps = built.pep_seq[i];
+        PyObject* op = PyUnicode_FromStringAndSize(ps.data(), static_cast<Py_ssize_t>(ps.size()));
+        if (!op) cleanup_and_throw();
+        PyList_SET_ITEM(l_pseq, static_cast<Py_ssize_t>(i), op);
+        const int32_t dr = built.decoy_rank[i];
+        const size_t oi = static_cast<size_t>(built.orig_tgt_idx[i]);
+        if (dr == 0) {
+            Py_INCREF(py_tm[oi]);
+            Py_INCREF(py_tp[oi]);
+            PyList_SET_ITEM(l_mseq, static_cast<Py_ssize_t>(i), py_tm[oi]);
+            PyList_SET_ITEM(l_prot, static_cast<Py_ssize_t>(i), py_tp[oi]);
+        } else {
+            char hdr_buf[24];
+            auto r = std::to_chars(hdr_buf, hdr_buf + 24, dr);
+            size_t hl = static_cast<size_t>(r.ptr - hdr_buf);
+            tmp_s.assign("DECOY_", 6);
+            tmp_s.append(hdr_buf, hl);
+            tmp_s.push_back('_');
+            tmp_s.append(ps);
+            PyObject* om = PyUnicode_FromStringAndSize(tmp_s.data(), static_cast<Py_ssize_t>(tmp_s.size()));
+            if (!om) cleanup_and_throw();
+            PyList_SET_ITEM(l_mseq, static_cast<Py_ssize_t>(i), om);
+            tmp_s.assign("DECOY_", 6);
+            tmp_s.append(hdr_buf, hl);
+            tmp_s.push_back('|');
+            tmp_s.append(tgt_prot[oi]);
+            PyObject* opr = PyUnicode_FromStringAndSize(tmp_s.data(), static_cast<Py_ssize_t>(tmp_s.size()));
+            if (!opr) cleanup_and_throw();
+            PyList_SET_ITEM(l_prot, static_cast<Py_ssize_t>(i), opr);
+        }
+    }
+    for (size_t i = 0; i < n_tgt_u; ++i) {
+        Py_DECREF(py_tm[i]);
+        Py_DECREF(py_tp[i]);
+    }
+
+    py::dict d;
+    d["empty"] = false;
+    d["prec_mz"] = vec_to_np(built.prec_mz);
+    d["charge"] = vec_to_np(built.charge);
+    d["irt"] = vec_to_np(built.irt);
+    d["pair_id"] = vec_to_np(built.pair_id);
+    d["decoy_rank"] = vec_to_np(built.decoy_rank);
+    d["pep_seq"] = py::reinterpret_steal<py::list>(l_pseq);
+    d["mod_seq"] = py::reinterpret_steal<py::list>(l_mseq);
+    d["proteins"] = py::reinterpret_steal<py::list>(l_prot);
+    d["frag_offsets"] = vec_to_np(built.frag_offsets);
+    d["frag_mz"] = vec_to_np(built.frag_mz);
+    d["frag_int"] = vec_to_np(built.frag_int);
+    return d;
+#endif
+}
+
+} // namespace
 
 PYBIND11_MODULE(_cupella_ext, m) {
     m.doc() = "CUPELLA C++20 core extension (OpenMP-optional, deterministic)";
@@ -430,15 +1019,31 @@ PYBIND11_MODULE(_cupella_ext, m) {
         .def_readonly("n_decoys_per_target", &DigestDB::n_decoys_per_target)
         .def_readonly("protein_names", &DigestDB::protein_names)
         .def_readonly("target_peps_il", &DigestDB::target_peps_il)
-        .def("n_sequences", [](const DigestDB& db) { return static_cast<int64_t>(db.sequences.size()); })
+        .def("n_sequences", [](const DigestDB& db) { return static_cast<int64_t>(db.n_sequences()); })
         .def("n_peptidoforms", [](const DigestDB& db) { return static_cast<int64_t>(db.peptidoforms.size()); })
         .def("get_sequences", [](const DigestDB& db, const std::vector<int32_t>& ids) {
+            const size_t ns = db.n_sequences();
             std::vector<std::string> out;
             out.reserve(ids.size());
-            for (int32_t id : ids) out.push_back(db.sequences.at(static_cast<size_t>(id)));
+            for (int32_t id : ids) {
+                if (id < 0 || static_cast<size_t>(id) >= ns) throw std::out_of_range("seq_idx out of range");
+                out.emplace_back(db.seq_view(id));
+            }
             return out;
         })
-        .def("all_sequences", [](const DigestDB& db) { return db.sequences; })
+        .def("get_target_peps_il", [](const DigestDB& db, const std::vector<int32_t>& ids) {
+            std::vector<std::string> out;
+            out.reserve(ids.size());
+            for (int32_t id : ids) out.push_back(db.target_peps_il.at(static_cast<size_t>(id)));
+            return out;
+        })
+        .def("all_sequences", [](const DigestDB& db) {
+            const size_t ns = db.n_sequences();
+            std::vector<std::string> out;
+            out.reserve(ns);
+            for (size_t i = 0; i < ns; ++i) out.emplace_back(db.seq_view(static_cast<int32_t>(i)));
+            return out;
+        })
         .def("pep_prot_csr", [](const DigestDB& db) {
             return py::make_tuple(vec_to_np(db.pep_prot_offsets), vec_to_np(db.pep_prot_ids));
         })
@@ -459,25 +1064,36 @@ PYBIND11_MODULE(_cupella_ext, m) {
             return py::make_tuple(sidx, pid, dr, op, nm, nmc);
         });
 
-    m.def("build_digest_db", &build_digest_db,
+    m.def("build_digest_db", [](
+              const std::vector<std::string>& prot_names,
+              const std::vector<std::string>& prot_seqs,
+              int min_len, int max_len, int max_missed, int n_decoys_per_target,
+              bool var_ox_m, bool var_phospho_sty, bool var_pala,
+              int max_var_mods, bool static_carbam_c, bool tryptic_digest, int n_threads
+          ) {
+              (void)tryptic_digest;
+              return build_digest_db(prot_names, prot_seqs, min_len, max_len, max_missed,
+                                     n_decoys_per_target, var_ox_m, var_phospho_sty, var_pala,
+                                     max_var_mods, static_carbam_c, n_threads);
+          },
           py::arg("prot_names"), py::arg("prot_seqs"),
           py::arg("min_len"), py::arg("max_len"), py::arg("max_missed"),
           py::arg("n_decoys_per_target"),
           py::arg("var_ox_m"), py::arg("var_phospho_sty"), py::arg("var_pala"),
-          py::arg("max_var_mods"), py::arg("static_carbam_c"), py::arg("tryptic_digest"),
+          py::arg("max_var_mods"), py::arg("static_carbam_c"), py::arg("tryptic_digest") = true,
           py::arg("n_threads") = 0,
           py::call_guard<py::gil_scoped_release>());
     m.def("analytical_irt", &analytical_irt);
-    m.def("featurize_peptides_rt", [](const std::vector<std::string>& seqs) {
+    m.def("featurize_peptides_rt", [](const std::vector<std::string>& seqs, int n_threads) {
         py::ssize_t n = static_cast<py::ssize_t>(seqs.size());
         py::array_t<double> arr({n, py::ssize_t(257)});
         if (n > 0) {
             double* ptr = arr.mutable_data();
             py::gil_scoped_release rel;
-            featurize_peptides_rt_seq(seqs, ptr);
+            featurize_peptides_rt_seq(seqs, ptr, n_threads);
         }
         return arr;
-    });
+    }, py::arg("seqs"), py::arg("n_threads") = 0);
     m.def("averagine_envelope3", &averagine_envelope3);
 
     m.def("search_dda", [](
@@ -514,6 +1130,31 @@ PYBIND11_MODULE(_cupella_ext, m) {
     py::arg("pre_sigma_ppm") = 0.0, py::arg("frag_sigma_ppm") = 0.0, py::arg("frag_sigma_da") = 0.0,
     py::arg("iso_log_prior") = std::array<double, 4>{0.0, 0.0, 0.0, 0.0},
     py::arg("max_spectra") = 0, py::arg("compute_ms1") = true);
+
+    m.def("compute_dda_ms1_xic", [](
+        const SpectraRun& run,
+        py::array_t<int32_t, py::array::c_style | py::array::forcecast> spec_idx,
+        py::array_t<double, py::array::c_style | py::array::forcecast> neutral_mass,
+        py::array_t<int8_t, py::array::c_style | py::array::forcecast> charge,
+        double pre_shift_ppm, double pre_tol_ppm, int n_threads
+    ) {
+        py::ssize_t n = spec_idx.size();
+        if (neutral_mass.size() != n || charge.size() != n) {
+            throw std::invalid_argument("compute_dda_ms1_xic array length mismatch");
+        }
+        py::array_t<double> cos_a(n), ppm_a(n), log_a(n), dt_a(n);
+        {
+            py::gil_scoped_release rel;
+            compute_dda_ms1_xic(
+                run, spec_idx.data(), neutral_mass.data(), charge.data(), static_cast<int64_t>(n),
+                pre_shift_ppm, pre_tol_ppm,
+                cos_a.mutable_data(), ppm_a.mutable_data(), log_a.mutable_data(), dt_a.mutable_data(),
+                n_threads
+            );
+        }
+        return py::make_tuple(cos_a, ppm_a, log_a, dt_a);
+    }, py::arg("run"), py::arg("spec_idx"), py::arg("neutral_mass"), py::arg("charge"),
+       py::arg("pre_shift_ppm"), py::arg("pre_tol_ppm"), py::arg("n_threads") = 0);
 
     m.def("score_dia_window", [](
         const SpectraRun& run,
@@ -883,7 +1524,7 @@ PYBIND11_MODULE(_cupella_ext, m) {
         py::array_t<int32_t, py::array::c_style | py::array::forcecast> run_idx,
         py::array_t<int32_t, py::array::c_style | py::array::forcecast> strip_idx,
         py::array_t<float, py::array::c_style | py::array::forcecast> rt_apex,
-        py::array_t<double, py::array::c_style | py::array::forcecast> frag_areas,
+        py::array frag_areas,
         py::array_t<int64_t, py::array::c_style | py::array::forcecast> foff_lib,
         py::array_t<double, py::array::c_style | py::array::forcecast> fmz_lib,
         py::array_t<double, py::array::c_style | py::array::forcecast> run_ms2_tol_ppm,
@@ -895,11 +1536,22 @@ PYBIND11_MODULE(_cupella_ext, m) {
         int n_cols = static_cast<int>(frag_areas.shape(1));
         int n_runs = static_cast<int>(run_ms2_tol_ppm.size());
         std::vector<double> out;
-        {
+        if (frag_areas.dtype().is(py::dtype::of<float>())) {
+            auto fa32 = py::array_t<float, py::array::c_style | py::array::forcecast>::ensure(frag_areas);
             py::gil_scoped_release rel;
-            out = compete_dia_fragments_cpp(
+            out = compete_dia_fragments_cpp<float>(
                 scores.data(), prec_idx.data(), pair_id.data(), decoy_rank.data(),
-                run_idx.data(), strip_idx.data(), rt_apex.data(), frag_areas.data(),
+                run_idx.data(), strip_idx.data(), rt_apex.data(), fa32.data(),
+                n, n_cols, foff_lib.data(), fmz_lib.data(),
+                run_ms2_tol_ppm.data(), run_rt_tol_min.data(), n_runs,
+                sc_cut, floor_sc, max_sc, min_unclaimed, n_threads
+            );
+        } else {
+            auto fa64 = py::array_t<double, py::array::c_style | py::array::forcecast>::ensure(frag_areas);
+            py::gil_scoped_release rel;
+            out = compete_dia_fragments_cpp<double>(
+                scores.data(), prec_idx.data(), pair_id.data(), decoy_rank.data(),
+                run_idx.data(), strip_idx.data(), rt_apex.data(), fa64.data(),
                 n, n_cols, foff_lib.data(), fmz_lib.data(),
                 run_ms2_tol_ppm.data(), run_rt_tol_min.data(), n_runs,
                 sc_cut, floor_sc, max_sc, min_unclaimed, n_threads
@@ -907,6 +1559,302 @@ PYBIND11_MODULE(_cupella_ext, m) {
         }
         return vec_to_np(out);
     });
+
+    m.def("load_tsv_library_mmap", &load_tsv_library_mmap_cpp,
+          py::arg("path"), py::arg("n_decoys_per_target") = 3,
+          py::arg("max_frags_per_prec") = 12, py::arg("n_threads") = 0);
+
+    py::class_<DiaRunIndex>(m, "DiaRunIndex")
+        .def("n_strips", [](const DiaRunIndex& r) { return static_cast<int64_t>(r.strips.size()); })
+        .def("n_ms1", [](const DiaRunIndex& r) { return r.ms1_idx.n_scans; });
+
+    m.def("build_dia_run_index", [](
+        const SpectraRun& run,
+        py::array_t<int32_t, py::array::c_style | py::array::forcecast> ms1_scans,
+        const py::list& strip_scans_list,
+        const py::list& strip_parity_list,
+        int n_threads
+    ) {
+        const size_t ns = strip_scans_list.size();
+        std::vector<py::array_t<int32_t, py::array::c_style | py::array::forcecast>> sc_hold;
+        std::vector<py::array_t<int8_t, py::array::c_style | py::array::forcecast>> pa_hold;
+        std::vector<const int32_t*> sc_ptrs(ns);
+        std::vector<int64_t> sc_lens(ns);
+        std::vector<const int8_t*> pa_ptrs(ns, nullptr);
+        sc_hold.reserve(ns); pa_hold.reserve(ns);
+        for (size_t i = 0; i < ns; ++i) {
+            sc_hold.push_back(strip_scans_list[i].cast<py::array_t<int32_t, py::array::c_style | py::array::forcecast>>());
+            sc_ptrs[i] = sc_hold.back().data();
+            sc_lens[i] = static_cast<int64_t>(sc_hold.back().size());
+            if (i < strip_parity_list.size() && !strip_parity_list[i].is_none()) {
+                pa_hold.push_back(strip_parity_list[i].cast<py::array_t<int8_t, py::array::c_style | py::array::forcecast>>());
+                if (pa_hold.back().size() == sc_hold.back().size()) pa_ptrs[i] = pa_hold.back().data();
+            }
+        }
+        py::gil_scoped_release rel;
+        return build_dia_run_index(run, ms1_scans.data(), static_cast<int64_t>(ms1_scans.size()),
+                                   sc_ptrs, sc_lens, pa_ptrs, n_threads);
+    }, py::arg("run"), py::arg("ms1_scans"), py::arg("strip_scans_list"),
+       py::arg("strip_parity_list"), py::arg("n_threads") = 0);
+
+    m.def("score_dia_all_strips_packed", [](
+        const DiaRunIndex& ridx,
+        py::array_t<int64_t, py::array::c_style | py::array::forcecast> strip_prec_off,
+        py::array_t<int32_t, py::array::c_style | py::array::forcecast> strip_prec_ids,
+        py::array_t<double, py::array::c_style | py::array::forcecast> lib_prec_mz,
+        py::array_t<int32_t, py::array::c_style | py::array::forcecast> lib_prec_charge,
+        py::array_t<float, py::array::c_style | py::array::forcecast> lib_rt_lo,
+        py::array_t<float, py::array::c_style | py::array::forcecast> lib_rt_hi,
+        py::array_t<int64_t, py::array::c_style | py::array::forcecast> lib_frag_off,
+        py::array_t<double, py::array::c_style | py::array::forcecast> lib_frag_mz,
+        py::array_t<float, py::array::c_style | py::array::forcecast> lib_frag_int,
+        double ms2_tol_ppm, double ms2_shift_ppm,
+        double ms1_tol_ppm, double ms1_shift_ppm,
+        double sigma_scans, int top_p, int n_threads, double raw_pick_mix,
+        py::array_t<int32_t, py::array::c_style | py::array::forcecast> lib_pair_id,
+        py::bytes seq_buf,
+        py::array_t<int32_t, py::array::c_style | py::array::forcecast> seq_off,
+        py::array_t<uint8_t, py::array::c_style | py::array::forcecast> lib_use_xby,
+        bool run_nnls,
+        py::array_t<float, py::array::c_style | py::array::forcecast> lib_pred_rt,
+        double rt_sigma, int min_frag_hits, double ms1_sig_ppm, double ms2_sig_ppm
+    ) {
+        const int64_t n_lib = static_cast<int64_t>(lib_prec_mz.size());
+        const int32_t* ppid = (lib_pair_id.size() == n_lib) ? lib_pair_id.data() : nullptr;
+        const float* pprt = (lib_pred_rt.size() == n_lib) ? lib_pred_rt.data() : nullptr;
+        char* sbuf_raw = nullptr; py::ssize_t sbuf_len = 0;
+        PYBIND11_BYTES_AS_STRING_AND_SIZE(seq_buf.ptr(), &sbuf_raw, &sbuf_len);
+        const char* sbuf = (seq_off.size() > 1 && sbuf_len > 0) ? sbuf_raw : nullptr;
+        const int32_t* soff = (sbuf != nullptr) ? seq_off.data() : nullptr;
+        const uint8_t* ux = (lib_use_xby.size() == n_lib && sbuf != nullptr) ? lib_use_xby.data() : nullptr;
+        std::vector<PackedDiaHits> chunks;
+        {
+            py::gil_scoped_release rel;
+            chunks = score_dia_all_strips_packed(
+                ridx, strip_prec_off.data(), strip_prec_ids.data(),
+                lib_prec_mz.data(), lib_prec_charge.data(),
+                lib_rt_lo.data(), lib_rt_hi.data(),
+                lib_frag_off.data(), lib_frag_mz.data(), lib_frag_int.data(),
+                ms2_tol_ppm, ms2_shift_ppm, ms1_tol_ppm, ms1_shift_ppm,
+                sigma_scans, top_p, n_threads, raw_pick_mix,
+                ppid, sbuf, soff, ux, run_nnls, pprt, rt_sigma,
+                min_frag_hits, ms1_sig_ppm, ms2_sig_ppm
+            );
+        }
+        return packed_chunks_to_dict(chunks, n_threads);
+    });
+
+    m.def("predict_dia_rt", [](
+        py::array_t<double, py::array::c_style | py::array::forcecast> irt,
+        py::array_t<double, py::array::c_style | py::array::forcecast> xk,
+        py::array_t<double, py::array::c_style | py::array::forcecast> yk,
+        py::object feats_obj, py::object mu_obj, py::object inv_sd_obj, py::object beta_obj,
+        double bias, double rt_min, double rt_max, int n_threads
+    ) {
+        py::array_t<double, py::array::c_style | py::array::forcecast> fa, ma, isa, ba;
+        const double* fp = nullptr; const double* mp = nullptr; const double* isp = nullptr; const double* bp = nullptr;
+        int64_t df = 0;
+        if (!feats_obj.is_none() && !beta_obj.is_none() && !mu_obj.is_none() && !inv_sd_obj.is_none()) {
+            fa = feats_obj.cast<py::array_t<double, py::array::c_style | py::array::forcecast>>();
+            ma = mu_obj.cast<py::array_t<double, py::array::c_style | py::array::forcecast>>();
+            isa = inv_sd_obj.cast<py::array_t<double, py::array::c_style | py::array::forcecast>>();
+            ba = beta_obj.cast<py::array_t<double, py::array::c_style | py::array::forcecast>>();
+            if (fa.ndim() == 2 && fa.shape(1) == ba.size()) {
+                fp = fa.data(); mp = ma.data(); isp = isa.data(); bp = ba.data(); df = static_cast<int64_t>(fa.shape(1));
+            }
+        }
+        std::vector<double> out;
+        {
+            py::gil_scoped_release rel;
+            out = predict_dia_rt_cpp(
+                irt.data(), static_cast<int64_t>(irt.size()),
+                xk.data(), yk.data(), static_cast<int64_t>(xk.size()),
+                fp, df, mp, isp, bp, bias, rt_min, rt_max, n_threads
+            );
+        }
+        return vec_to_np(out);
+    });
+
+    m.def("score_hgb_trees_indexed", [](
+        py::array_t<float, py::array::c_style | py::array::forcecast> X_base,
+        py::array_t<float, py::array::c_style | py::array::forcecast> X_dyn,
+        py::array_t<int32_t, py::array::c_style | py::array::forcecast> idx,
+        py::array_t<int32_t, py::array::c_style | py::array::forcecast> tree_off,
+        py::array_t<int32_t, py::array::c_style | py::array::forcecast> feat_idx,
+        py::array_t<double, py::array::c_style | py::array::forcecast> thresh,
+        py::array_t<double, py::array::c_style | py::array::forcecast> value,
+        py::array_t<int32_t, py::array::c_style | py::array::forcecast> left,
+        py::array_t<int32_t, py::array::c_style | py::array::forcecast> right,
+        py::array_t<uint8_t, py::array::c_style | py::array::forcecast> is_leaf,
+        py::array_t<uint8_t, py::array::c_style | py::array::forcecast> miss_left,
+        double baseline, int n_threads
+    ) {
+        int64_t d_b = (X_base.ndim() == 2) ? static_cast<int64_t>(X_base.shape(1)) : 0;
+        int64_t d_d = (X_dyn.ndim() == 2) ? static_cast<int64_t>(X_dyn.shape(1)) : 0;
+        const float* xd = (d_d > 0) ? X_dyn.data() : nullptr;
+        int64_t n_trees = static_cast<int64_t>(tree_off.size()) - 1;
+        std::vector<double> out;
+        {
+            py::gil_scoped_release rel;
+            out = score_hgb_trees_indexed(
+                X_base.data(), d_b, xd, d_d, idx.data(), static_cast<int64_t>(idx.size()),
+                tree_off.data(), n_trees, feat_idx.data(), thresh.data(), value.data(),
+                left.data(), right.data(), is_leaf.data(), miss_left.data(), baseline, n_threads
+            );
+        }
+        return vec_to_np(out);
+    });
+
+    m.def("best_peak_contiguous", [](
+        py::array_t<int32_t, py::array::c_style | py::array::forcecast> indices,
+        py::array_t<double, py::array::c_style | py::array::forcecast> scores,
+        py::array_t<int32_t, py::array::c_style | py::array::forcecast> peak_rank,
+        py::array_t<int64_t, py::array::c_style | py::array::forcecast> entity_key
+    ) {
+        std::vector<int32_t> out;
+        {
+            py::gil_scoped_release rel;
+            out = best_peak_contiguous_cpp(
+                indices.data(), static_cast<int64_t>(indices.size()),
+                scores.data(), peak_rank.data(), entity_key.data()
+            );
+        }
+        return vec_to_np(out);
+    });
+
+    m.def("multi_knockoff_paired_dense", [](
+        py::array_t<double, py::array::c_style | py::array::forcecast> scores,
+        py::array_t<uint8_t, py::array::c_style | py::array::forcecast> is_target,
+        py::array_t<int64_t, py::array::c_style | py::array::forcecast> pair_id,
+        int64_t n_pairs_u, int m_dec
+    ) {
+        std::pair<std::vector<double>, std::vector<uint8_t>> res;
+        {
+            py::gil_scoped_release rel;
+            res = multi_knockoff_paired_dense_cpp(
+                scores.data(), is_target.data(), pair_id.data(),
+                static_cast<int64_t>(scores.size()), n_pairs_u, m_dec
+            );
+        }
+        py::array_t<bool> win(static_cast<py::ssize_t>(res.second.size()));
+        if (!res.second.empty()) std::memcpy(win.mutable_data(), res.second.data(), res.second.size());
+        return py::make_tuple(vec_to_np(res.first), win);
+    });
+
+    m.def("collapse_and_mk_q_dense", [](
+        py::array_t<double, py::array::c_style | py::array::forcecast> scores,
+        py::array_t<uint8_t, py::array::c_style | py::array::forcecast> is_target,
+        py::array_t<int64_t, py::array::c_style | py::array::forcecast> pair_id,
+        py::array_t<int64_t, py::array::c_style | py::array::forcecast> entity_key,
+        int64_t n_entities, int64_t n_pairs_u, int m_dec
+    ) {
+        std::pair<std::vector<double>, std::vector<uint8_t>> res;
+        {
+            py::gil_scoped_release rel;
+            res = collapse_and_mk_q_dense_cpp(
+                scores.data(), is_target.data(), pair_id.data(), entity_key.data(),
+                static_cast<int64_t>(scores.size()), n_entities, n_pairs_u, m_dec
+            );
+        }
+        py::array_t<bool> bm(static_cast<py::ssize_t>(res.second.size()));
+        if (!res.second.empty()) std::memcpy(bm.mutable_data(), res.second.data(), res.second.size());
+        return py::make_tuple(vec_to_np(res.first), bm);
+    });
+
+    m.def("fill_dia_dyn_1run", [](
+        py::array_t<int32_t, py::array::c_style | py::array::forcecast> idx,
+        py::array_t<double, py::array::c_style | py::array::forcecast> rt_apex,
+        py::array_t<double, py::array::c_style | py::array::forcecast> fwhm_scans,
+        py::array_t<int64_t, py::array::c_style | py::array::forcecast> rt_idx_src,
+        py::array_t<double, py::array::c_style | py::array::forcecast> pred_by_key,
+        double sigma_rt, bool rt_valid, double inv_fwhm_med,
+        py::array_t<float, py::array::c_style> X_dyn,
+        py::object rt_z_out_obj, int n_threads
+    ) {
+        int64_t d_dyn = (X_dyn.ndim() == 2) ? static_cast<int64_t>(X_dyn.shape(1)) : 0;
+        double* rzp = nullptr;
+        py::array_t<double, py::array::c_style> rza;
+        if (!rt_z_out_obj.is_none()) {
+            rza = rt_z_out_obj.cast<py::array_t<double, py::array::c_style>>();
+            rzp = rza.mutable_data();
+        }
+        float* xdp = X_dyn.mutable_data();
+        py::gil_scoped_release rel;
+        fill_dia_dyn_1run_cpp(
+            idx.data(), static_cast<int64_t>(idx.size()),
+            rt_apex.data(), fwhm_scans.data(), rt_idx_src.data(),
+            rt_valid ? pred_by_key.data() : nullptr,
+            sigma_rt, rt_valid, inv_fwhm_med, xdp, d_dyn, rzp, n_threads
+        );
+    });
+
+    m.def("build_pair_cv_gid", [](const py::list& pair_seqs) {
+        const size_t n = pair_seqs.size();
+        std::vector<std::string> sv;
+        sv.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            Py_ssize_t ln = 0;
+            const char* p = PyUnicode_AsUTF8AndSize(PyList_GET_ITEM(pair_seqs.ptr(), static_cast<Py_ssize_t>(i)), &ln);
+            sv.emplace_back(p ? p : "", p ? static_cast<size_t>(ln) : 0);
+        }
+        std::vector<uint64_t> out;
+        {
+            py::gil_scoped_release rel;
+            out = build_pair_cv_gid_cpp(sv);
+        }
+        return vec_to_np(out);
+    });
+
+    m.def("build_dia_il_prot_csr", [](
+        py::array_t<int32_t, py::array::c_style | py::array::forcecast> uniq_pids,
+        py::array_t<int32_t, py::array::c_style | py::array::forcecast> t_lib_idx,
+        const py::list& pair_seqs,
+        const py::list& prot_lib
+    ) {
+        const int64_t n_up = static_cast<int64_t>(uniq_pids.size());
+        const int32_t* up = uniq_pids.data();
+        const int32_t* tli = t_lib_idx.data();
+        PyObject* ps_ptr = pair_seqs.ptr();
+        PyObject* pl_ptr = prot_lib.ptr();
+        // Copy only strings referenced by uniq_pids into compact flat vectors
+        std::vector<std::string> sub_seq(static_cast<size_t>(n_up));
+        std::vector<std::string> sub_prot(static_cast<size_t>(n_up));
+        std::vector<int32_t> ident(static_cast<size_t>(n_up));
+        for (int64_t ui = 0; ui < n_up; ++ui) {
+            int32_t pv = up[ui];
+            int32_t ti = tli[pv];
+            Py_ssize_t l1 = 0, l2 = 0;
+            const char* s1 = PyUnicode_AsUTF8AndSize(PyList_GET_ITEM(ps_ptr, pv), &l1);
+            const char* s2 = PyUnicode_AsUTF8AndSize(PyList_GET_ITEM(pl_ptr, ti), &l2);
+            sub_seq[static_cast<size_t>(ui)].assign(s1 ? s1 : "", s1 ? static_cast<size_t>(l1) : 0);
+            sub_prot[static_cast<size_t>(ui)].assign(s2 ? s2 : "", s2 ? static_cast<size_t>(l2) : 0);
+            ident[static_cast<size_t>(ui)] = static_cast<int32_t>(ui);
+        }
+        DiaIlProtCsr csr;
+        {
+            py::gil_scoped_release rel;
+            csr = build_dia_il_prot_csr_cpp(ident.data(), n_up, ident.data(), sub_seq, sub_prot);
+        }
+        return py::make_tuple(vec_to_np(csr.uniq_il_for_pid), csr.all_prots, vec_to_np(csr.off_p), vec_to_np(csr.ids_p));
+    });
+
+    m.def("interference_weighted_precursor_quant_batch", [](
+        py::array_t<double, py::array::c_style | py::array::forcecast> F_batch,
+        int n_threads
+    ) {
+        if (F_batch.ndim() != 3) throw std::runtime_error("F_batch must be 3D (n_prec, n_runs, n_frags)");
+        int64_t npq = static_cast<int64_t>(F_batch.shape(0));
+        int64_t nr = static_cast<int64_t>(F_batch.shape(1));
+        int64_t nf = static_cast<int64_t>(F_batch.shape(2));
+        std::vector<double> flat;
+        {
+            py::gil_scoped_release rel;
+            flat = interference_weighted_precursor_quant_batch_cpp(F_batch.data(), npq, nr, nf, n_threads);
+        }
+        py::array_t<double> arr({static_cast<py::ssize_t>(npq), static_cast<py::ssize_t>(nr)});
+        if (!flat.empty()) std::memcpy(arr.mutable_data(), flat.data(), flat.size() * sizeof(double));
+        return arr;
+    }, py::arg("F_batch"), py::arg("n_threads") = 0);
 
     m.def("nnls", [](
         py::array_t<double, py::array::c_style | py::array::forcecast> A,

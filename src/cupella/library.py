@@ -62,19 +62,6 @@ def strip_mod_seq(mod_seq: str) -> str:
     return re.sub(r"\[[^\]]*\]|\([^)]*\)", "", mod_seq).replace("_", "")
 
 
-def _mutate_decoy_seq(seq: str, k: int) -> str:
-    """Deterministic KR-preserving residue permutation (reverse/swap/shuffle) for decoy library."""
-    if len(seq) < 4:
-        return seq[::-1]
-    keep_c = seq[-1] in ("K", "R")
-    core = list(seq[:-1] if keep_c else seq)
-    digest = hashlib.sha256(f"{seq.replace('I','L')}#{k}".encode()).digest()
-    seed = int.from_bytes(digest[:8], "little")
-    rng = np.random.default_rng(seed)
-    rng.shuffle(core)
-    return "".join(core) + (seq[-1] if keep_c else "")
-
-
 def theoretical_by_mz(seq: str, charge: int, ion_type: str, ion_num: int, ion_z: int = 1,
                       mod_offsets: dict[int, float] | None = None) -> float:
     L = len(seq)
@@ -120,19 +107,41 @@ class SpectralLibrary:
 
 
 def _read_tsv_columns(path: Path, usecols: list[str]) -> tuple[dict[str, np.ndarray], int]:
-    """Read only required TSV columns into numpy arrays (pyarrow when available, else pandas)."""
+    """Read only required TSV columns into numpy arrays (pyarrow when available, else pandas).
+
+    Fails closed with UnicodeDecodeError when pyarrow falls back to binary columns on non-UTF8 bytes.
+    """
     unique_cols = list(dict.fromkeys(usecols))
     try:
+        import pyarrow as pa  # type: ignore
         import pyarrow.csv as pacsv  # type: ignore
 
-        tbl = pacsv.read_csv(
-            path,
-            read_options=pacsv.ReadOptions(use_threads=True),
-            parse_options=pacsv.ParseOptions(delimiter="\t"),
-            convert_options=pacsv.ConvertOptions(include_columns=unique_cols),
-        )
-        n = tbl.num_rows
-        return {c: tbl[c].to_numpy(zero_copy_only=False) for c in unique_cols}, n
+        try:
+            tbl = pacsv.read_csv(
+                path,
+                read_options=pacsv.ReadOptions(use_threads=True),
+                parse_options=pacsv.ParseOptions(delimiter="\t"),
+                convert_options=pacsv.ConvertOptions(
+                    include_columns=unique_cols,
+                    check_utf8=True,
+                ),
+            )
+        except pa.ArrowInvalid as exc:
+            msg = str(exc)
+            if "utf8" in msg.lower() or "utf-8" in msg.lower():
+                raise UnicodeDecodeError("utf-8", b"", 0, 1, msg) from exc
+            raise
+        out: dict[str, np.ndarray] = {}
+        for c in unique_cols:
+            col = tbl[c]
+            arr = col.to_numpy(zero_copy_only=False)
+            if pa.types.is_binary(col.type) or pa.types.is_large_binary(col.type):
+                for val in arr:
+                    if isinstance(val, (bytes, bytearray)):
+                        val.decode("utf-8")
+                raise UnicodeDecodeError("utf-8", b"", 0, 1, f"invalid UTF-8 in column {c!r}")
+            out[c] = arr
+        return out, tbl.num_rows
     except ImportError:
         df = pd.read_csv(path, sep="\t", usecols=unique_cols, low_memory=False)
         return {c: df[c].to_numpy() for c in unique_cols}, len(df)
@@ -150,6 +159,27 @@ def load_tsv_library(
     p = Path(path)
     if not p.is_file():
         raise FileNotFoundError(f"Spectral library not found: {p}")
+    fast = ext.load_tsv_library_mmap(str(p), int(n_decoys_per_target), int(max_frags_per_prec), int(n_threads))
+    if fast is not None:
+        if fast.get("empty", False):
+            return SpectralLibrary(0, n_decoys_per_target, np.array([]), np.array([], np.int32), np.array([]),
+                                   np.array([], np.int32), np.array([], np.int32), [], [], [],
+                                   np.array([0], np.int64), np.array([]), np.array([], np.float32))
+        return SpectralLibrary(
+            n_prec=len(fast["pep_seq"]),
+            n_decoys_per_target=int(n_decoys_per_target),
+            precursor_mz=fast["prec_mz"],
+            charge=fast["charge"],
+            irt=fast["irt"],
+            pair_id=fast["pair_id"],
+            decoy_rank=fast["decoy_rank"],
+            pep_seq=fast["pep_seq"],
+            mod_seq=fast["mod_seq"],
+            proteins=fast["proteins"],
+            frag_offsets=fast["frag_offsets"],
+            frag_mz=fast["frag_mz"],
+            frag_int=fast["frag_int"],
+        )
     header_cols = pd.read_csv(p, sep="\t", nrows=0).columns.tolist()
     col_map = {c.lower(): c for c in header_cols}
 
@@ -362,69 +392,6 @@ def load_tsv_library(
         frag_mz=out["frag_mz"],
         frag_int=out["frag_int"],
     )
-
-
-def build_library_from_dda_results(
-    ext: Any,
-    run: Any,
-    psms_df: pd.DataFrame,
-    out_tsv: str | Path,
-    fdr_cut: float = 0.01,
-    max_frags: int = 8,
-) -> Path:
-    """Build a real empirical DIA-NN/OpenSWATH-format TSV spectral library from confident DDA PSMs."""
-    sub = psms_df[(psms_df["is_target"]) & (psms_df["spectrum_q"] <= fdr_cut)].copy()
-    sub = sub.sort_values("score", ascending=False).drop_duplicates(["sequence", "charge"])
-    rows = []
-    for _, r in sub.iterrows():
-        seq = str(r["sequence"])
-        z = int(r["charge"])
-        sidx = int(r["spec_idx"])
-        rt = float(r["rt_min"])
-        pmz = (float(r["calc_mass"]) + z * MASS_PROTON) / z
-        mz, inten = run.spectrum_peaks(sidx)
-        if mz.size == 0:
-            continue
-        frags = []
-        L = len(seq)
-        for ft in ("y", "b"):
-            for fn in range(2, L):
-                for fz in (1, 2) if z >= 3 else (1,):
-                    tmz = theoretical_by_mz(seq, z, ft, fn, fz)
-                    if tmz < 150.0 or tmz > 2000.0:
-                        continue
-                    tol = max(0.01, tmz * 20e-6)
-                    idx = int(np.searchsorted(mz, tmz - tol))
-                    best_i = 0.0
-                    while idx < mz.size and mz[idx] <= tmz + tol:
-                        if inten[idx] > best_i:
-                            best_i = float(inten[idx])
-                        idx += 1
-                    if best_i > 0.0:
-                        frags.append((best_i, tmz, ft, fn, fz))
-        if len(frags) < 3:
-            continue
-        frags.sort(reverse=True)
-        frags = frags[:max_frags]
-        top_i = frags[0][0]
-        for bi, tmz, ft, fn, fz in frags:
-            rows.append({
-                "PrecursorMz": round(pmz, 6),
-                "ProductMz": round(tmz, 6),
-                "LibraryIntensity": round(bi / top_i, 6),
-                "NormalizedRetentionTime": round(rt, 4),
-                "PrecursorCharge": z,
-                "ModifiedPeptideSequence": seq,
-                "ProteinId": str(r["proteins"]),
-                "FragmentType": ft,
-                "FragmentSeriesNumber": fn,
-                "FragmentCharge": fz,
-                "Decoy": 0,
-            })
-    out_p = Path(out_tsv)
-    out_p.parent.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame(rows).to_csv(out_p, sep="\t", index=False)
-    return out_p
 
 
 def build_insilico_library(
