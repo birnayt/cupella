@@ -563,7 +563,7 @@ PYBIND11_MODULE(_cupella_ext, m) {
         py::array_t<int32_t, py::array::c_style | py::array::forcecast> ms1_scans
     ) {
         py::gil_scoped_release rel;
-        return build_mz_inverted_index(run, ms1_scans.data(), static_cast<int64_t>(ms1_scans.size()));
+        return build_ms1_inverted_index(run, ms1_scans.data(), static_cast<int64_t>(ms1_scans.size()));
     });
 
     m.def("score_dia_window_indexed", [](
