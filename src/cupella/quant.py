@@ -10,6 +10,13 @@ import numpy as np
 import pandas as pd
 
 
+def _log2sumexp(vals: np.ndarray) -> float:
+    """Overflow/underflow-safe log2(sum(2**vals)) for a non-empty finite 1D array."""
+    m = float(np.max(vals))
+    with np.errstate(under="ignore"):
+        return m + float(np.log2(np.sum(np.power(2.0, vals - m))))
+
+
 def maxlfq_rollup(log2_mat: np.ndarray) -> np.ndarray:
     """Exact MaxLFQ pairwise median log2-ratio least squares (Cox et al. MCP 2014).
 
@@ -75,7 +82,7 @@ def maxlfq_rollup(log2_mat: np.ndarray) -> np.ndarray:
         k = len(comp)
         if k == 1:
             u = comp[0]
-            prof[u] = float(np.log2(np.nansum(np.power(2.0, M[obs[:, u], u]))))
+            prof[u] = _log2sumexp(M[obs[:, u], u])
             continue
         pos = {u: idx for idx, u in enumerate(comp)}
         L = np.zeros((k + 1, k), dtype=np.float64)
@@ -96,10 +103,9 @@ def maxlfq_rollup(log2_mat: np.ndarray) -> np.ndarray:
         L[k, :] = 1.0
         rhs[k] = 0.0
         x, _, _, _ = np.linalg.lstsq(L, rhs, rcond=None)
-        # Preserve total raw intensity sum across runs in the component
-        total_raw = sum(float(np.nansum(np.power(2.0, M[obs[:, u], u]))) for u in comp)
-        raw_rel = np.sum(np.power(2.0, x))
-        shift = float(np.log2(max(1e-12, total_raw) / max(1e-12, raw_rel)))
+        # Preserve total raw intensity sum across runs in the component in log2 space
+        comp_vals = np.concatenate([M[obs[:, u], u] for u in comp])
+        shift = _log2sumexp(comp_vals) - _log2sumexp(x)
         for idx, u in enumerate(comp):
             prof[u] = float(x[idx] + shift)
     return prof
