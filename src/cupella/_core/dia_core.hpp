@@ -163,9 +163,7 @@ struct MzInvertedIndex {
     std::vector<float> scan_rt;               // size n_scans
 
     static inline int mz_bin(double mz) noexcept {
-        if (mz <= 0.0) return 0;
-        int b = static_cast<int>(mz * INV_BIN_W);
-        return b < N_BINS ? b : (N_BINS - 1);
+        return detail::clamp_bin(mz * INV_BIN_W, N_BINS);
     }
 
     inline void query(double lo_mz, double hi_mz, int32_t& out_lo, int32_t& out_hi) const noexcept {
@@ -372,8 +370,8 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
         float* row = scan_rho.data() + static_cast<size_t>(t) * N_BINS;
         double tic = 0.0;
         for (int64_t p = lo; p < hi; ++p) {
-            int b = static_cast<int>(run.mz[static_cast<size_t>(p)] / BIN_W);
-            if (b >= 0 && b < N_BINS) row[b] += static_cast<float>(1.0 / BIN_W);
+            int b = detail::in_range_bin(run.mz[static_cast<size_t>(p)] / BIN_W, N_BINS);
+            if (b >= 0) row[b] += static_cast<float>(1.0 / BIN_W);
             tic += static_cast<double>(run.intensity[static_cast<size_t>(p)]);
         }
         scan_tic[static_cast<size_t>(t)] = tic;
@@ -1171,7 +1169,7 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
                         }
                     }
                     const double tmz = frag_mz[fo + f] * (1.0 + ms2_shift_ppm * 1e-6);
-                    const int b = std::clamp(static_cast<int>(tmz / BIN_W), 0, N_BINS - 1);
+                    const int b = detail::clamp_bin(tmz / BIN_W, N_BINS);
                     const double tol = std::max(0.0015, tmz * ms2_tol_ppm * 1e-6);
                     const double lam = 2.0 * tol * static_cast<double>(rho_row[b]);
                     const double p_hit = std::clamp(-std::expm1(-std::min(lam, 50.0)), 1e-9, 0.999999);

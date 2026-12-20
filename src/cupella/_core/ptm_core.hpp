@@ -189,8 +189,8 @@ inline std::vector<IsomerScore> score_ptm_isomers(
     for (int64_t p = lo; p < hi; ++p) {
         double inten = static_cast<double>(run.intensity[static_cast<size_t>(p)]);
         if (inten > max_i) max_i = inten;
-        int b = static_cast<int>(run.mz[static_cast<size_t>(p)] / BIN_W);
-        if (b >= 0 && b < N_BINS) ++bin_cnt[b];
+        int b = detail::in_range_bin(run.mz[static_cast<size_t>(p)] / BIN_W, N_BINS);
+        if (b >= 0) ++bin_cnt[b];
     }
     if (max_i <= 0.0) return results;
 
@@ -239,7 +239,7 @@ inline std::vector<IsomerScore> score_ptm_isomers(
             if (tmz < mz_lo - 1.0 || tmz > mz_hi + 1.0) return;
             double shifted = tmz * (1.0 + frag_shift_ppm * 1e-6) + frag_shift_da;
             double tol = std::max(frag_tol_da, shifted * frag_tol_ppm * 1e-6);
-            int b = std::clamp(static_cast<int>(shifted / BIN_W), 0, N_BINS - 1);
+            int b = detail::clamp_bin(shifted / BIN_W, N_BINS);
             double lam = 2.0 * tol * (static_cast<double>(bin_cnt[b]) + 0.5) / BIN_W;
             double p_hit = std::clamp(-std::expm1(-std::min(lam, 50.0)), 1e-9, 0.999999);
             if (is_det) ++nd_t;
@@ -333,8 +333,8 @@ inline void spectrum_noise_model(
     for (int64_t p = lo; p < hi; ++p) {
         double inten = static_cast<double>(run.intensity[static_cast<size_t>(p)]);
         if (inten > max_i) max_i = inten;
-        int b = static_cast<int>(run.mz[static_cast<size_t>(p)] / BIN_W);
-        if (b >= 0 && b < N_BINS) ++bin_cnt[b];
+        int b = detail::in_range_bin(run.mz[static_cast<size_t>(p)] / BIN_W, N_BINS);
+        if (b >= 0) ++bin_cnt[b];
     }
     if (max_i <= 0.0) { mu_n = -2.0; sd_n = 0.7; return; }
     const size_t n = static_cast<size_t>(hi - lo);
@@ -628,7 +628,7 @@ inline std::vector<IsomerScore> score_ptm_isomers_bayes(
         cp.valid = true;
         double sh = tmz * (1.0 + frag_shift_ppm * 1e-6) + frag_shift_da;
         double tol = std::max(frag_tol_da, sh * frag_tol_ppm * 1e-6);
-        int b = std::clamp(static_cast<int>(sh / BIN_W), 0, N_BINS - 1);
+        int b = detail::clamp_bin(sh / BIN_W, N_BINS);
         double lam = 2.0 * tol * (static_cast<double>(bin_cnt[b]) + 0.5) / BIN_W;
         double p_n = std::clamp(-std::expm1(-std::min(lam, 50.0)), 1e-9, 0.99);
         int64_t pk = detail::find_best_peak(run.mz.data(), run.intensity.data(), lo, hi, sh, tol);
