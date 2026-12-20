@@ -90,7 +90,11 @@ class CupellaResult:
             q_col = "precursor_q" if (self.mode == "dia" and "precursor_q" in self.psms.columns) else "spectrum_q"
             if not self.psms.empty and q_col in self.psms.columns:
                 qv = pd.to_numeric(self.psms[q_col], errors="coerce")
-                psms_out = self.psms[qv <= eff_max_q]
+                keep_m = qv <= eff_max_q
+                if self.mode == "dia" and "run_precursor_q" in self.psms.columns:
+                    rqv = pd.to_numeric(self.psms["run_precursor_q"], errors="coerce")
+                    keep_m = keep_m | (rqv <= eff_max_q)
+                psms_out = self.psms[keep_m]
             else:
                 psms_out = self.psms
             if not self.peptides.empty and "peptide_q" in self.peptides.columns:
