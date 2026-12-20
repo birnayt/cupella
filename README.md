@@ -187,7 +187,7 @@ On Exploris 9-fold HYE, per-run gating trims quantified counts from 5,038 Human 
 
 ## Known issues (0.3.0)
 
-Compared with 0.2.0, 0.3.0 improves 175 metrics and trades 113 regressions across 351 tracked metrics (63 tied; deterministic metrics carry spread 0):
+Compared with 0.2.0, 0.3.0 improves 176 metrics and trades 117 regressions across 356 tracked metrics (63 tied; deterministic metrics carry spread 0):
 
 - **DIA depth vs. AlphaDIA (1W/1T/2L):** Ahead on SWATH Kidney (9,949 vs. 7,750 unique pf precs), tied on HeLa 2h (62,284 vs. 63,506, -1.9%), and behind on Mouse Cortex (65,056 vs. 68,510, -5.0%) and Exploris 4-run (47,705 vs. 55,181, -13.5%; union-of-per-run 50,193 vs. 55,181). 72%–88% of lost single-run targets share the same apex with `q > 0.01`.
 - **Protein-group eFDP above nominal 1%:** Open-tier all-foreign PG eFDP is 2.21% (SWATH), 2.79% (HeLa 2h, below AlphaDIA 4.71%), 2.27% (Mouse, below 2.81%), and 3.02% (Exploris, slightly above 2.94%); strictly archaeal `PYRFU` is 0.00%, 0.86%, 0.70%, and 1.30%. Internal DDA spans 0.81%–1.60% (0.2.0: 1.06%–1.60%); internal DIA all-entrapment spans 1.32%–4.52% (0.2.0: 1.90%–3.40%).
