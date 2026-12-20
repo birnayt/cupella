@@ -2169,6 +2169,39 @@ inline std::vector<DiaPeakHit> score_dia_window_indexed(
     return out;
 }
 
+inline MzInvertedIndex build_ms1_inverted_index(
+    const SpectraRun& run,
+    const int32_t* ms1_scans,
+    int64_t n_ms1_scans
+) {
+    if (n_ms1_scans <= 0) {
+        return build_mz_inverted_index(run, ms1_scans, 0);
+    }
+    auto rt_less = [](float a, float b) noexcept {
+        const bool na = std::isnan(a), nb = std::isnan(b);
+        if (na != nb) return !na; // finite before NaN (strict weak ordering)
+        return a < b;
+    };
+    bool sorted = true;
+    for (int64_t t = 0; t < n_ms1_scans; ++t) {
+        int32_t s = ms1_scans[t];
+        if (s < 0 || static_cast<int64_t>(s) >= run.n_spectra) {
+            throw std::out_of_range("MS1 scan index out of range");
+        }
+        if (t > 0 && rt_less(run.rt_min[static_cast<size_t>(s)], run.rt_min[static_cast<size_t>(ms1_scans[t - 1])])) {
+            sorted = false;
+        }
+    }
+    if (sorted) {
+        return build_mz_inverted_index(run, ms1_scans, n_ms1_scans);
+    }
+    std::vector<int32_t> ord(ms1_scans, ms1_scans + n_ms1_scans);
+    std::stable_sort(ord.begin(), ord.end(), [&](int32_t a, int32_t b) {
+        return rt_less(run.rt_min[static_cast<size_t>(a)], run.rt_min[static_cast<size_t>(b)]);
+    });
+    return build_mz_inverted_index(run, ord.data(), n_ms1_scans);
+}
+
 // Backwards-compatible wrapper building a temporary MS1 index when called standalone.
 inline std::vector<DiaPeakHit> score_dia_window(
     const SpectraRun& run,
@@ -2195,7 +2228,7 @@ inline std::vector<DiaPeakHit> score_dia_window(
     const int8_t* win_parity = nullptr,
     double raw_pick_mix = 0.0
 ) {
-    MzInvertedIndex ms1_idx = build_mz_inverted_index(run, ms1_scans, n_ms1_scans);
+    MzInvertedIndex ms1_idx = build_ms1_inverted_index(run, ms1_scans, n_ms1_scans);
     return score_dia_window_indexed(
         run, win_scans, n_win_scans, win_parity, ms1_idx, n_prec,
         prec_global_idx, prec_mz, prec_charge, rt_lo, rt_hi,

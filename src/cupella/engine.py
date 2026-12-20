@@ -1669,9 +1669,17 @@ def _search_dia_pipeline(
         meta = run.metadata()
         run_fp, run_fp_h = _run_content_fingerprint(run, meta)
         ms_level = np.asarray(meta["ms_level"])
-        ms1_scans = np.flatnonzero(ms_level == 1).astype(np.int32)
-        ms2_scans = np.flatnonzero(ms_level == 2).astype(np.int32)
         rts = np.asarray(meta["rt_min"], dtype=np.float32)
+        ms1_scans = np.flatnonzero(ms_level == 1).astype(np.int32)
+        if ms1_scans.size > 1:
+            ms1_rts_v = rts[ms1_scans]
+            needs_sort = bool(
+                np.any(ms1_rts_v[1:] < ms1_rts_v[:-1])
+                or np.any(np.isnan(ms1_rts_v[:-1]) & ~np.isnan(ms1_rts_v[1:]))
+            )
+            if needs_sort:
+                ms1_scans = ms1_scans[np.argsort(ms1_rts_v, kind="mergesort")]
+        ms2_scans = np.flatnonzero(ms_level == 2).astype(np.int32)
         rt_min_v = float(rts.min()) if rts.size else 0.0
         rt_max_v = float(rts.max()) if rts.size else 1.0
         offs_a = np.asarray(meta["offsets"])

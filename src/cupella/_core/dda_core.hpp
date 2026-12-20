@@ -447,6 +447,21 @@ inline std::vector<PsmHit> search_dda(
         }
     }
     if (all_ms2.empty()) return {};
+    if (ms1_rts.size() > 1) {
+        auto rt_less = [](float a, float b) noexcept {
+            const bool na = std::isnan(a), nb = std::isnan(b);
+            if (na != nb) return !na; // finite before NaN (strict weak ordering)
+            return a < b;
+        };
+        if (!std::is_sorted(ms1_rts.begin(), ms1_rts.end(), rt_less)) {
+            std::stable_sort(ms1_indices.begin(), ms1_indices.end(), [&](int32_t a, int32_t b) {
+                return rt_less(run.rt_min[static_cast<size_t>(a)], run.rt_min[static_cast<size_t>(b)]);
+            });
+            for (size_t i = 0; i < ms1_indices.size(); ++i) {
+                ms1_rts[i] = run.rt_min[static_cast<size_t>(ms1_indices[i])];
+            }
+        }
+    }
 
     std::vector<int32_t> ms2_indices;
     if (max_spectra > 0 && static_cast<int64_t>(all_ms2.size()) > max_spectra) {
