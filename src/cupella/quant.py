@@ -111,10 +111,96 @@ def maxlfq_rollup(log2_mat: np.ndarray) -> np.ndarray:
     return prof
 
 
+def _pairwise_median_shifts(L: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Non-iterative pairwise median log2-ratio least squares for (n_runs, n_frags) log2 matrix.
+
+    Solves each connected run component directly (matching ``maxlfq_rollup``), avoiding
+    alternating median-polish slow contraction or 2-cycle stalling under sparse chained dropout.
+    """
+    n_runs, _ = L.shape
+    obs = np.isfinite(L)
+    has_any = obs.any(axis=1)
+    adj: list[list[tuple[int, float, float]]] = [[] for _ in range(n_runs)]
+    for i in range(n_runs):
+        if not has_any[i]:
+            continue
+        for j in range(i + 1, n_runs):
+            if not has_any[j]:
+                continue
+            both = obs[i] & obs[j]
+            cnt = int(both.sum())
+            if cnt == 0:
+                continue
+            r_ij = float(np.median(L[i, both] - L[j, both]))
+            w_ij = float(np.sqrt(cnt))
+            adj[i].append((j, r_ij, w_ij))
+            adj[j].append((i, -r_ij, w_ij))
+
+    row_shift = np.full(n_runs, np.nan, dtype=np.float64)
+    visited = np.zeros(n_runs, dtype=bool)
+    for start in range(n_runs):
+        if visited[start] or not has_any[start]:
+            continue
+        comp = []
+        q = deque([start])
+        visited[start] = True
+        while q:
+            u = q.popleft()
+            comp.append(u)
+            for v, _, _ in adj[u]:
+                if not visited[v]:
+                    visited[v] = True
+                    q.append(v)
+        comp.sort()
+        k = len(comp)
+        if k == 1:
+            row_shift[comp[0]] = 0.0
+            continue
+        pos = {u: idx for idx, u in enumerate(comp)}
+        A = np.zeros((k + 1, k), dtype=np.float64)
+        rhs = np.zeros(k + 1, dtype=np.float64)
+        for u in comp:
+            iu = pos[u]
+            for v, r_uv, w_uv in adj[u]:
+                if v <= u:
+                    continue
+                iv = pos[v]
+                A[iu, iu] += w_uv
+                A[iv, iv] += w_uv
+                A[iu, iv] -= w_uv
+                A[iv, iu] -= w_uv
+                rhs[iu] += w_uv * r_uv
+                rhs[iv] -= w_uv * r_uv
+        A[k, :] = 1.0
+        rhs[k] = 0.0
+        x, _, _, _ = np.linalg.lstsq(A, rhs, rcond=None)
+        x -= float(np.median(x))
+        for idx, u in enumerate(comp):
+            row_shift[u] = float(x[idx])
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        rs = np.where(np.isfinite(row_shift), row_shift, 0.0)
+        col_med = np.nanmedian(L - rs[:, None], axis=0)
+        row_med = np.nanmedian(L - col_med[None, :], axis=1)
+    return col_med, row_med
+
+
 def interference_weighted_precursor_quant(
     frag_areas: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Cross-run interference-robust precursor abundance from fragment-ion area matrix.
+
+    Fragments observed in only one run are excluded from cross-run ratio estimation and
+    component reference sums so a single-run interference-only fragment cannot inflate
+    every run in its component or collapse residual MAD to zero. Consequently, absolute
+    precursor scale reflects shared fragments (>= 2 runs) only, matching ratio-based
+    downstream MaxLFQ protein rollup. Runs possessing only singleton fragments retain
+    their raw observed sum (independently scaled, ``interf_score = 0``).
+
+    Run offsets are initialized via non-iterative pairwise median log2-ratio least squares
+    (matching ``maxlfq_rollup``; exact on cycle-consistent data and free of median-polish
+    iteration caps or 2-cycle stalling under sparse chained dropout).
 
     Parameters
     ----------
@@ -131,41 +217,76 @@ def interference_weighted_precursor_quant(
     interf = np.zeros(n_runs, dtype=np.float64)
     if n_runs == 0 or n_frags == 0:
         return prec_int, interf
+    pos = np.isfinite(F) & (F > 0.0)
     with np.errstate(divide="ignore", invalid="ignore"):
-        L = np.where(F > 0.0, np.log2(F), np.nan)
+        L = np.where(pos, np.log2(np.where(pos, F, 1.0)), np.nan)
     if n_runs == 1:
-        s = float(np.sum(F[0, F[0] > 0.0]))
+        s = float(np.sum(F[0, pos[0]]))
         if s > 0.0:
             prec_int[0] = s
         return prec_int, interf
 
-    # Estimate consensus relative fragment offsets via median polish (2 passes)
-    with warnings.catch_warnings():
-        warnings.simplefilter('ignore', RuntimeWarning)
-        col_med = np.nanmedian(L, axis=0)
-        col_med = np.where(np.isfinite(col_med), col_med, np.nan)
-        R = L - col_med[None, :]
-        row_med = np.nanmedian(R, axis=1)
-    resid = R - row_med[:, None]
+    # Restrict cross-run estimation to fragments observed in >= 2 runs so 1-run
+    # interference-only fragments cannot inflate component reference sums or mask MAD.
+    shared = pos.sum(axis=0) >= 2
+    L_use = np.where(shared[None, :], L, np.nan)
+
+    # Non-iterative pairwise median log2-ratio least squares (exact on chained dropout).
+    col_med, row_med = _pairwise_median_shifts(L_use)
+    resid = (L_use - col_med[None, :]) - row_med[:, None]
     # Interference inflates a single fragment in a single run (positive residual >> 0)
     abs_res = np.abs(resid)
     with warnings.catch_warnings():
-        warnings.simplefilter('ignore', RuntimeWarning)
+        warnings.simplefilter("ignore", RuntimeWarning)
         mad = float(np.nanmedian(abs_res))
     scale = max(0.25, 1.4826 * mad) if np.isfinite(mad) else 0.5
     # Huber/Cauchy continuous weight (stronger down-weighting on positive interference spikes)
     z = resid / scale
     w = np.where(np.isfinite(z), np.where(z > 0.0, 1.0 / (1.0 + z * z), 1.0 / (1.0 + 0.25 * z * z)), 0.0)
+
+    # Pin each run to the consensus fragment sum of its connected fragment-co-occurrence
+    # component so missing fragments in a subset of runs do not inject a scale-drop bias,
+    # while disjoint fragment components remain independently scaled.
+    obs_mat = np.isfinite(L_use) & (w > 0.0)
+    parent = list(range(n_frags))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
     for r in range(n_runs):
-        valid = np.isfinite(L[r]) & (w[r] > 0.0)
-        if not valid.any():
-            continue
-        wr = w[r, valid]
-        # Weighted geometric-ratio-consistent log2 intensity, rescaled to total clean fragment sum
-        est_shift = float(np.sum(wr * (L[r, valid] - col_med[valid])) / np.sum(wr))
-        clean_sum_ref = float(np.sum(np.power(2.0, col_med[valid])))
-        prec_int[r] = float(clean_sum_ref * (2.0 ** est_shift))
-        interf[r] = float(np.median(np.maximum(0.0, resid[r, valid])))
+        cols = np.flatnonzero(obs_mat[r])
+        if cols.size > 1:
+            r0 = _find(int(cols[0]))
+            for c in cols[1:]:
+                rc = _find(int(c))
+                if rc != r0:
+                    parent[rc] = r0
+
+    comp_cols: dict[int, list[int]] = {}
+    for f in range(n_frags):
+        if np.isfinite(col_med[f]):
+            comp_cols.setdefault(_find(f), []).append(f)
+    comp_log2_ref = {
+        root: _log2sumexp(col_med[cols])
+        for root, cols in comp_cols.items()
+    }
+
+    for r in range(n_runs):
+        valid = obs_mat[r]
+        if valid.any():
+            wr = w[r, valid]
+            # Weighted geometric-ratio-consistent log2 intensity, rescaled to component consensus sum
+            est_shift = float(np.sum(wr * (L_use[r, valid] - col_med[valid])) / np.sum(wr))
+            first_col = int(np.flatnonzero(valid)[0])
+            with np.errstate(over="ignore", under="ignore"):
+                prec_int[r] = float(np.exp2(comp_log2_ref[_find(first_col)] + est_shift))
+            interf[r] = float(np.median(np.maximum(0.0, resid[r, valid])))
+        elif not np.isfinite(L_use[r]).any() and pos[r].any():
+            # Fallback only for runs with zero shared (>=2-run) fragments
+            prec_int[r] = float(np.sum(F[r, pos[r]]))
     return prec_int, interf
 
 
