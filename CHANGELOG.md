@@ -5,6 +5,21 @@ All notable changes to CUPELLA are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-21
+
+### Added
+- **Dual-seed Pass-2 rescoring (no full-run switch) & strict inner-OOF HGB:** Removed the Pass-2 full-run binary seed choice (`rank` vs. `coel`). Both `delta_rank_peak` and `delta_rank_peak_coel` are passed directly into `X_dyn` (`d_dyn = 6`), each outer training fold seeds `pos_idx` from the union of 1% `rank` and `coel` positives, and iterative HGB peak re-picking + RT refitting run strictly via inner 2-fold I/L-family-grouped OOF inside `tr_idx` (early-stopping at `< 0.5%` relative gain under a binding 4-round budget (69/72 outer folds reach 4 rounds), final full outer-fold fit at `lr = 0.05`).
+- **All-negative outer-fold HGB training:** Removed the `400,000` negative subsampling cap (`max_fit_neg = 0`).
+- **Derived anchor-tail RT window:** `_DiaRTModel` widens the Pass-2 extraction half-window to `max(0.75, n_sigma * sigma_rt, tail_half_min)` where `tail_half_min` is the 99.5th percentile of absolute anchor OOF RT residuals (`n >= 200`).
+- **Optional compiled decoy RNG seed & `hgb_cap_hit`:** Added `decoy_seed: int = 0` to `library.load_tsv_library` / `load_tsv_library_mmap` / `expand_library_with_decoys` (keeping the 8-argument `cupella.search` signature unchanged) and explicit `hgb_cap_hit` and `hgb_oof_rounds` diagnostics.
+- **Community PRs included (all by `@birnayt`):** PR #8 (`int32_t` bounds checking in `mmap` TSV integer parser), PR #9 (retain `run_precursor_q <= eff_max_q` rows in compact DIA `psms.tsv` via OR-filter), and PR #10 (overflow-safe unclamped `log2`-sum-exp accumulation and explicit NaN propagation in pairwise-Laplacian DIA quantification).
+
+### Changed
+- **Open-tier DIA (4/4 ahead of AlphaDIA 2.8.0 on unique pf precs and PG eFDP):** SWATH Kidney 9,949 -> 14,259 pf precs (PG 1,803 [2.21%] -> 2,343 [0.99%, `PYRFU` 0.00%]); HeLa 2h 62,284 -> 66,272 (PG 2.85%); Mouse Cortex 65,056 -> 69,785 (PG 2.40%); Exploris 4-run 47,705 -> 56,156 unique (union-of-per-run 59,827; PG 7,409 [3.02%] -> 7,906 [2.73%, `PYRFU` 1.22%]; 9-fold HYE quantified counts 4,697/386/261 -> 5,143/479/302).
+- **Internal & blind DIA:** HYE 4-run 68,828 -> 73,426 precs (PG 8,567 -> 8,887), HYE Gamma 68,961 -> 73,161, HeLa 0.5h 27,645 -> 33,725 (+22.0%), HeLa 1h 47,056 -> 50,809, Yeast 39,805 -> 42,083 (PG eFDP 2.32% -> 1.76%), blind Human 55,136 -> 57,560, *E. coli* 6-frag 9,713 -> 9,923 (PG eFDP 4.52% -> 3.98%), *E. coli* top-12 9,813 -> 9,954, *E. coli* lib-free 6,814 -> 7,251.
+- **Nulls & stability:** Mouse Cortex wrong-species DIA drops from 0/15 to 0/0 (1%/5% FDR). DIA MBR null absent Yeast 4.74% -> 4.29% (donor-conditioned 3.80%) and *E. coli* 2.17% -> 1.91% (donor-conditioned 1.44%). HGB-only 5-seed DIA pairwise flip drops 0.76% -> 0.60%. `HeLa 0.5h` `n_anch_thr` / `n_pos_thr` sensitivity flattens to -0.81% / -0.79%.
+- **Tradeoffs:** Multi-round inner-OOF HGB with all negatives increases DIA wall time vs. 0.3.0 (e.g., HYE 4-run 563.34 -> 2,010.57 s; Exploris 4-run 594.79 -> 2,673.28 s) and adds ~0.1–5.8 GiB peak RAM across DIA datasets (measured via `VmHWM`). Compact Exploris 4-run `psms.tsv` grows 374.20 -> 463.44 MB under PR #9's OR-filter plus higher identification depth. Fold+HGB 5-seed DIA SD is 55.40 (vs. 16.57; pairwise flip 2.33% vs. 2.13%). 10 open constants remain in `C3_CONSTANT_AUDIT.md`.
+
 ## [0.3.0] - 2026-12-20
 
 ### Added
@@ -32,7 +47,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Known tradeoffs vs. 0.2.0
 - Per-run `protein_matrix` gating raises HYE 4-run missingness from 0.15%–0.50% (ungated broadcast in 0.2.0) to 7.96%–29.39% (like-for-like with AlphaDIA) and reduces quantified counts.
 - Evidence-weighted Occam parsimony collapses zero-unique-peptide paralogue splits (HeLa 0.5h 4,360 -> 4,017; HYE 4-run 8,606 -> 8,567) and removes length bias (*E. coli* 6-frag all-entrap PG eFDP 3.19% -> 4.52%, PY 1.89%).
-- Unified Pass-2 dual-seed selection chose `coel` narrowly over `rank` on HeLa 0.5h (5,684 vs. 5,406), dropping HeLa 0.5h 29,540 -> 27,645 precs (while lifting blind Human 1-run 53,153 -> 55,136, HeLa 1h 46,179 -> 47,056, and Yeast 38,570 -> 39,805).
+- Unified Pass-2 dual-seed selection chose `coel` narrowly over `rank` on HeLa 0.5h (5,684 vs. 5,406), dropping HeLa 0.5h 29,540 -> 27,645 precs (while lifting blind Human 1-run 53,153 -> 55,136, HeLa 1h 45,755 (46,179 isolated rerun) -> 47,056, and Yeast 38,570 -> 39,805).
 - HYE 4-run Yeast median is 1.031 (vs. 1.001 in 0.2.0) and Gamma Yeast is 0.977 (vs. 1.007), while all three species IQRs tighten.
 - Wrong-species DIA at 5% FDR: *E. coli* vs. Yeast + *P. furiosus* returns 8 precs / 8 prots (0 at 1%); Mouse Cortex vs. *E. coli* + *P. furiosus* returns 15 precs / 0 prots (0 at 1%, 9 exact I/L mouse matches). **10 open constants remain** (4 cliffs + 6 flat seed-path).
 

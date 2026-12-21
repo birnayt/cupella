@@ -864,6 +864,7 @@ def _search_dda_pipeline(
         "nan_count": nan_cnt,
         "inf_count": int(np.isinf(psms["score"].to_numpy()).sum() + np.isinf(psms["spectrum_q"].to_numpy()).sum()),
         "cap_hit": not bool(res_diag.get("converged", True)),
+        "hgb_cap_hit": bool(res_diag.get("hgb_cap_hit", False)),
         "fdr_target": float(fdr),
         "flr_target": float(flr),
     }
@@ -987,6 +988,7 @@ class _DiaRTModel:
     bias: float = 0.0
     sigma_rt: float = 10.0
     valid: bool = False
+    tail_half_min: float = 0.0
 
     def predict_pairs(self, pair_irt: np.ndarray, pair_feats: np.ndarray | None = None, n_threads: int = 1) -> np.ndarray:
         if self.base.valid and self.base.x_knots.size >= 2 and pair_irt.size >= 8192:
@@ -1009,7 +1011,7 @@ class _DiaRTModel:
                 np.full(pair_irt.shape, self.base.rt_max, dtype=np.float32),
             )
         pred = self.predict_pairs(pair_irt, pair_feats, n_threads=n_threads)
-        half = max(0.75, n_sigma * self.sigma_rt)
+        half = max(0.75, n_sigma * self.sigma_rt, self.tail_half_min)
         lo = np.clip(pred - half, self.base.rt_min, self.base.rt_max).astype(np.float32)
         hi = np.clip(pred + half, self.base.rt_min, self.base.rt_max).astype(np.float32)
         return lo, hi
@@ -1074,7 +1076,8 @@ def _fit_dia_rt_model(
     valid_base = bool(sig_base < 0.45 * span)
     bm = MonotoneRTModel(xk, yk, sig_base, rt_min, rt_max, valid_base)
     if not valid_base or S is None or n < 120:
-        return _DiaRTModel(bm, sigma_rt=sig_base, valid=valid_base)
+        _th0 = float(np.percentile(np.abs(y - oof_base), 99.5)) if (valid_base and n >= 200) else 0.0
+        return _DiaRTModel(bm, sigma_rt=sig_base, valid=valid_base, tail_half_min=_th0)
 
     # Select Huber-Ridge penalty strictly via 3-fold OOF MAD; keep Ridge ONLY if it genuinely beats base!
     mu_s = np.mean(S, axis=0)
@@ -1098,9 +1101,11 @@ def _fit_dia_rt_model(
             best_lam = lam
 
     if best_lam is None:
-        return _DiaRTModel(bm, sigma_rt=sig_base, valid=True)
+        _th = float(np.percentile(np.abs(r_oof), 99.5)) if n >= 200 else 0.0
+        return _DiaRTModel(bm, sigma_rt=sig_base, valid=True, tail_half_min=_th)
     beta, bias = _fit_huber_ridge(Z_all, r_oof, best_lam, sig_base)
-    return _DiaRTModel(bm, mu_s=mu_s, inv_sd_s=inv_sd_s, beta=beta, bias=bias, sigma_rt=best_sig, valid=True)
+    _th2 = float(np.percentile(np.abs(r_oof - (Z_all @ beta + bias)), 99.5)) if n >= 200 else 0.0
+    return _DiaRTModel(bm, mu_s=mu_s, inv_sd_s=inv_sd_s, beta=beta, bias=bias, sigma_rt=best_sig, valid=True, tail_half_min=_th2)
 
 
 def _best_peak_indices(
@@ -1450,17 +1455,20 @@ def _dia_group_cv_rescore_and_pick(
     decoy_rank: np.ndarray | None = None,
     run_fp_hashes: np.ndarray | None = None,
     contiguous_entities: bool = False,
-    max_fit_neg: int = 400000,
+    max_fit_neg: int = 0,
+    alt_base_score: np.ndarray | None = None,
+    alt_delta_rank_peak: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
     """Leak-free iterative group-CV deterministic C++ Newton-IRLS rescoring with peak re-picking & OOF RT refit."""
     n_rows, d_base = X_base.shape
-    d_dyn = 5
+    d_dyn = 6 if alt_delta_rank_peak is not None else 5
     diag: dict[str, Any] = {
         "n_rows_peaks": int(n_rows),
         "n_features_raw": int(d_base + d_dyn),
         "n_features_active": 0,
         "used_rescoring": False,
         "converged": True,
+        "hgb_cap_hit": False,
         "selected_lambdas": [],
         "n_iters": int(n_iters),
         "fold_pos_counts": [],
@@ -1486,6 +1494,8 @@ def _dia_group_cv_rescore_and_pick(
     X_f32 = X_base if (X_base.dtype == np.float32 and X_base.flags.c_contiguous) else np.ascontiguousarray(X_base, dtype=np.float32)
     X_dyn = np.empty((n_rows, d_dyn), dtype=np.float32)
     X_dyn[:, 4] = delta_rank_peak.astype(np.float32, copy=False)
+    if alt_delta_rank_peak is not None:
+        X_dyn[:, 5] = alt_delta_rank_peak.astype(np.float32, copy=False)
     stag_col_idx = np.array([i for i, c in enumerate(feat_names) if c in _DIA_STAG_COLS], dtype=np.int32)
     ns_rows_all = np.flatnonzero(~is_staggered).astype(np.int32)
     has_stag_global = bool(is_staggered.any())
@@ -1563,9 +1573,22 @@ def _dia_group_cv_rescore_and_pick(
             q_tr, win_tr = _fast_mk_qvalues(
                 base_score[tr_best], is_target[tr_best], pair_id[tr_best], n_decoys_per_target, n_pairs_dense
             )
-            pos_idx = tr_best[win_tr & is_target[tr_best] & (q_tr <= 0.01)]
-            if pos_idx.size < 30:
-                pos_idx = tr_best[win_tr & is_target[tr_best] & (q_tr <= 0.05)]
+            p_r01 = tr_best[win_tr & is_target[tr_best] & (q_tr <= 0.01)]
+            p_r05 = tr_best[win_tr & is_target[tr_best] & (q_tr <= 0.05)]
+            if alt_base_score is not None:
+                tr_best_a = _best_peak_indices(tr_idx, alt_base_score, peak_rank, entity_key, contiguous=contiguous_entities)
+                q_ta, win_ta = _fast_mk_qvalues(
+                    alt_base_score[tr_best_a], is_target[tr_best_a], pair_id[tr_best_a], n_decoys_per_target, n_pairs_dense
+                )
+                p_a01 = tr_best_a[win_ta & is_target[tr_best_a] & (q_ta <= 0.01)]
+                p_a05 = tr_best_a[win_ta & is_target[tr_best_a] & (q_ta <= 0.05)]
+                p_u01 = np.union1d(p_r01, p_a01)
+                p_u05 = np.union1d(p_r05, p_a05)
+                pos_idx = p_u01 if p_u01.size >= 30 else p_u05
+                if (p_a01.size, p_a05.size) > (p_r01.size, p_r05.size):
+                    tr_best = tr_best_a
+            else:
+                pos_idx = p_r01 if p_r01.size >= 30 else p_r05
             if pos_idx.size < 30:
                 return _fallback()
 
@@ -1722,7 +1745,7 @@ def _dia_group_cv_rescore_and_pick(
                 except ImportError:
                     _hgb_cls = None
 
-                neg_nl = neg_idx[:: max(1, neg_idx.size // 400000)]
+                neg_nl = neg_idx if max_fit_neg <= 0 else neg_idx[:: max(1, neg_idx.size // max_fit_neg)]
                 neg_stat_m = neg_idx[:: max(1, neg_idx.size // 200000)]
                 nl_all = np.concatenate((pos_idx, neg_nl)).astype(np.int32)
                 nl_y = np.empty(nl_all.size, dtype=np.float32)
@@ -1799,6 +1822,93 @@ def _dia_group_cv_rescore_and_pick(
                                 _prev_lp, _prev_ln = _lp, _ln
                             del _X_it, _y_it, _X_iv, _y_iv, _clf_es
                         diag.setdefault("hgb_selected_iters", []).append(int(_best_it))
+                        if _best_it >= 600:
+                            diag["hgb_cap_hit"] = True
+                        # Strictly inner 2-fold I/L-family-grouped OOF peak re-picking and RT refit inside tr_idx:
+                        # val_idx never enters tr_idx, and every target + paired decoys stay in the same inner half.
+                        _pos_cur = pos_idx
+                        _tb_cur = tr_best
+                        _prev_pos_set = None
+                        _salt_f = np.uint64(0x9E3779B97F4A7C15 ^ (0x517CC1B727220A95 + np.uint64(f)))
+                        _tr_h_map = ((gid_src[tr_idx].astype(np.uint64) * _salt_f) >> np.uint64(33)) & np.uint64(1)
+                        _tr_oof_sc = np.full(tr_idx.size, -1e9, dtype=np.float64)
+                        _in_iters = max(100, _best_it // 2)
+                        _oof_rounds_done = 0
+                        for _hit in range(1, 5):
+                            _in_ok = True
+                            for _inf in (0, 1):
+                                _inf_va_loc = np.flatnonzero(_tr_h_map == _inf).astype(np.int32)
+                                if _inf_va_loc.size == 0:
+                                    continue
+                                _inf_tr_p_m = (((gid_src[_pos_cur].astype(np.uint64) * _salt_f) >> np.uint64(33)) & np.uint64(1)) != _inf
+                                _inf_tr_n_m = (((gid_src[_tb_cur].astype(np.uint64) * _salt_f) >> np.uint64(33)) & np.uint64(1)) != _inf
+                                _p_in = _pos_cur[_inf_tr_p_m]
+                                _neg_c = _tb_cur[_inf_tr_n_m & (~is_target[_tb_cur])]
+                                if _p_in.size < 100 or _neg_c.size < 250:
+                                    _in_ok = False
+                                    break
+                                _n_in = _neg_c if max_fit_neg <= 0 else _neg_c[:: max(1, _neg_c.size // max_fit_neg)]
+                                _all_in = np.concatenate((_p_in, _n_in)).astype(np.int32)
+                                _y_in = np.empty(_all_in.size, dtype=np.float32)
+                                _y_in[: _p_in.size] = 1.0
+                                _y_in[_p_in.size :] = 0.0
+                                _X_in = np.empty((_all_in.size, d_base + d_dyn), dtype=np.float32)
+                                _X_in[:, :d_base] = X_f32[_all_in]
+                                _X_in[:, d_base:] = X_dyn[_all_in]
+                                _clf_in = _hgb_cls(
+                                    max_iter=_in_iters,
+                                    max_depth=5,
+                                    learning_rate=0.10,
+                                    min_samples_leaf=40,
+                                    l2_regularization=10.0,
+                                    early_stopping=False,
+                                    random_state=42 + f + 100 * _hit + 10 * _inf,
+                                )
+                                _clf_in.fit(_X_in, _y_in)
+                                del _X_in
+                                _t_in = _extract_hgb_trees(_clf_in)
+                                _tr_oof_sc[_inf_va_loc] = _score_hgb_indexed(_clf_in, _t_in, X_f32, X_dyn, tr_idx[_inf_va_loc], n_threads)
+                            if not _in_ok:
+                                break
+                            _tb_new_loc = _best_peak_indices(
+                                np.arange(tr_idx.size, dtype=np.int32),
+                                _tr_oof_sc,
+                                peak_rank[tr_idx],
+                                entity_key[tr_idx],
+                                contiguous=contiguous_entities,
+                            )
+                            _tb_new = tr_idx[_tb_new_loc]
+                            _q_new, _w_new = _fast_mk_qvalues(
+                                _tr_oof_sc[_tb_new_loc], is_target[_tb_new], pair_id[_tb_new], n_decoys_per_target, n_pairs_dense
+                            )
+                            _pos_new = _tb_new[_w_new & is_target[_tb_new] & (_q_new <= 0.01)]
+                            if _pos_new.size < 200:
+                                break
+                            _oof_rounds_done += 1
+                            _tb_cur = _tb_new
+                            _pos_cur = _pos_new
+                            if n_runs == 1 and _pos_cur.size >= 40:
+                                _pp2 = rt_idx_src[_pos_cur]
+                                _rm2 = _fit_dia_rt_model(pair_irt[_pp2], rt_apex[_pos_cur], rt_bounds[0][0], rt_bounds[0][1], pair_rt_feats[_pp2])
+                                if _rm2.valid:
+                                    cur_rt_mods = [_rm2]
+                                    cur_fwhm_meds = [max(1.0, float(np.median(fwhm_scans[_pos_cur])))]
+                                    _fill_dyn(cur_rt_mods, cur_fwhm_meds, target_idx=tr_idx, rt_z_buf=None, repredict=True)
+                            if _prev_pos_set is not None:
+                                _rel_g = (_pos_new.size - _prev_pos_set.size) / max(1, _prev_pos_set.size)
+                                if _rel_g < 0.005:
+                                    break
+                            _prev_pos_set = _pos_new
+                        diag.setdefault("hgb_oof_rounds", []).append(int(_oof_rounds_done))
+                        _neg_c = _tb_cur[~is_target[_tb_cur]]
+                        _neg_fin = _neg_c if max_fit_neg <= 0 else _neg_c[:: max(1, _neg_c.size // max_fit_neg)]
+                        _all_fin = np.concatenate((_pos_cur, _neg_fin)).astype(np.int32)
+                        _y_fin = np.empty(_all_fin.size, dtype=np.float32)
+                        _y_fin[: _pos_cur.size] = 1.0
+                        _y_fin[_pos_cur.size :] = 0.0
+                        _X_fin = np.empty((_all_fin.size, d_base + d_dyn), dtype=np.float32)
+                        _X_fin[:, :d_base] = X_f32[_all_fin]
+                        _X_fin[:, d_base:] = X_dyn[_all_fin]
                         clf = _hgb_cls(
                             max_iter=_best_it,
                             max_depth=5,
@@ -1808,8 +1918,12 @@ def _dia_group_cv_rescore_and_pick(
                             early_stopping=False,
                             random_state=42 + f,
                         )
-                        clf.fit(X_nl_tr, nl_y)
+                        clf.fit(_X_fin, _y_fin)
+                        del _X_fin
                         hgb_trees = _extract_hgb_trees(clf)
+                        neg_stat_m = _neg_c[:: max(1, _neg_c.size // 200000)]
+                        if n_runs == 1:
+                            _fill_dyn(cur_rt_mods, cur_fwhm_meds, target_idx=val_idx, rt_z_buf=rt_z_final, repredict=False)
                         rv_m = _score_hgb_indexed(clf, hgb_trees, X_f32, X_dyn, val_idx, n_threads)
                         rd_m = _score_hgb_indexed(clf, hgb_trees, X_f32, X_dyn, neg_stat_m, n_threads)
                     del X_nl_tr
@@ -2707,22 +2821,16 @@ def _search_dia_pipeline(
             _fidx2 = {nm: i for i, nm in enumerate(feat_names)}
             _icc2 = _fidx2.get("lib_cos_coel", -1)
             _icp2 = _fidx2.get("coel_p_wmean", -1)
+            _sc_coel2 = None
+            _drp_coel2 = None
             if _icc2 >= 0 and _icp2 >= 0 and n_peaks_r > 0:
-                _ne2 = int(ek2.max()) + 1
-                _np2 = int(pid2.max()) + 1
-                _qb2, _bmb2 = _fast_collapse_and_fdr(base_s2, ist2, pid2, ek2, m, _ne2, _np2)
-                _nb2 = (int((_bmb2 & ist2 & (_qb2 <= 0.01)).sum()), int((_bmb2 & ist2 & (_qb2 <= 0.05)).sum()))
                 _sc_coel2 = (
                     h2["X_base"][:, _icc2].astype(np.float64)
                     * h2["X_base"][:, _icp2].astype(np.float64)
                     - 0.1 * np.minimum(rt_z2, 12.0)
                 )
-                _qc2, _bmc2 = _fast_collapse_and_fdr(_sc_coel2, ist2, pid2, ek2, m, _ne2, _np2)
-                _nc2 = (int((_bmc2 & ist2 & (_qc2 <= 0.01)).sum()), int((_bmc2 & ist2 & (_qc2 <= 0.05)).sum()))
-                _w2 = _nc2 > _nb2
-                pass2_seed_info = {"rank_n01": _nb2[0], "rank_n05": _nb2[1], "coel_n01": _nc2[0], "coel_n05": _nc2[1], "winner": "coel" if _w2 else "rank"}
-                if _w2:
-                    base_s2 = _sc_coel2
+                _drp_coel2 = _delta_rank_peak_contiguous(_sc_coel2, ek2)
+            pass2_seed_info = {"mode": "dual_union_infold"}
             drp2 = _delta_rank_peak_contiguous(base_s2, ek2)
             ridx2 = np.zeros(n_peaks_r, dtype=np.int32)
             cv_gid2 = pair_cv_gid[pid2]
@@ -2737,7 +2845,8 @@ def _search_dia_pipeline(
                 rt_key=pidx2.astype(np.int64) if has_distinct_decoy_irt else None,
                 decoy_rank=dr2,
                 run_fp_hashes=np.asarray([run_fp_h], dtype=np.uint64),
-                contiguous_entities=True, max_fit_neg=400000,
+                contiguous_entities=True, max_fit_neg=0,
+                alt_base_score=_sc_coel2, alt_delta_rank_peak=_drp_coel2,
             )
             # Keep only the single winning peak per precursor for this run (frees rejected peaks immediately!)
             win_part_r = {
@@ -2980,6 +3089,7 @@ def _search_dia_pipeline(
         "n_rows_peaks": int(sum(d["n_rows_peaks"] for d in res_diags_all)),
         "used_rescoring": any(d["used_rescoring"] for d in res_diags_all),
         "converged": all(d["converged"] for d in res_diags_all),
+        "hgb_cap_hit": any(d.get("hgb_cap_hit", False) for d in res_diags_all),
     }
 
     # Precursor-level Multi-Knockoff+ q-values (global across runs: best score per prec_idx, compete within pair_id)
@@ -3124,6 +3234,7 @@ def _search_dia_pipeline(
         "nan_count": int(np.isnan(rescored).sum()),
         "inf_count": int(np.isinf(rescored).sum()),
         "cap_hit": not bool(res_diag.get("converged", True)),
+        "hgb_cap_hit": bool(res_diag.get("hgb_cap_hit", False)),
         "fdr_target": float(fdr),
         "flr_target": float(flr),
     }

@@ -519,10 +519,11 @@ static py::object load_tsv_library_mmap_cpp(
     const std::string& path,
     int n_decoys_per_target,
     int max_frags_per_prec,
-    int n_threads
+    int n_threads,
+    uint64_t decoy_seed = 0ULL
 ) {
 #ifndef __unix__
-    (void)path; (void)n_decoys_per_target; (void)max_frags_per_prec; (void)n_threads;
+    (void)decoy_seed; (void)path; (void)n_decoys_per_target; (void)max_frags_per_prec; (void)n_threads;
     return py::none();
 #else
     MmapGuard mg;
@@ -885,7 +886,7 @@ static py::object load_tsv_library_mmap_cpp(
                 tgt_seq, tgt_pmz.data(), tgt_z.data(), tgt_irt.data(),
                 tgt_foff.data(), tgt_fmz.data(), tgt_fint.data(),
                 tgt_ftype.data(), tgt_fnum.data(), tgt_fz.data(),
-                n_decoys_per_target, nt
+                n_decoys_per_target, nt, decoy_seed
             );
         }
     }
@@ -1500,7 +1501,7 @@ PYBIND11_MODULE(_cupella_ext, m) {
         py::array_t<uint8_t, py::array::c_style | py::array::forcecast> tgt_ftype,
         py::array_t<int16_t, py::array::c_style | py::array::forcecast> tgt_fnum,
         py::array_t<uint8_t, py::array::c_style | py::array::forcecast> tgt_fz,
-        int n_decoys_per_target, int n_threads
+        int n_decoys_per_target, int n_threads, uint64_t decoy_seed
     ) {
         BuiltDecoyLib res;
         {
@@ -1509,7 +1510,7 @@ PYBIND11_MODULE(_cupella_ext, m) {
                 tgt_seq, tgt_pmz.data(), tgt_charge.data(), tgt_irt.data(),
                 tgt_foff.data(), tgt_fmz.data(), tgt_fint.data(),
                 tgt_ftype.data(), tgt_fnum.data(), tgt_fz.data(),
-                n_decoys_per_target, n_threads
+                n_decoys_per_target, n_threads, decoy_seed
             );
         }
         py::dict d;
@@ -1524,7 +1525,7 @@ PYBIND11_MODULE(_cupella_ext, m) {
         d["frag_mz"] = vec_to_np(res.frag_mz);
         d["frag_int"] = vec_to_np(res.frag_int);
         return d;
-    });
+    }, py::arg("tgt_seq"), py::arg("tgt_pmz"), py::arg("tgt_charge"), py::arg("tgt_irt"), py::arg("tgt_foff"), py::arg("tgt_fmz"), py::arg("tgt_fint"), py::arg("tgt_ftype"), py::arg("tgt_fnum"), py::arg("tgt_fz"), py::arg("n_decoys_per_target"), py::arg("n_threads") = 0, py::arg("decoy_seed") = uint64_t{0});
 
 
     m.def("compete_dia_fragments", [](
@@ -1573,7 +1574,7 @@ PYBIND11_MODULE(_cupella_ext, m) {
 
     m.def("load_tsv_library_mmap", &load_tsv_library_mmap_cpp,
           py::arg("path"), py::arg("n_decoys_per_target") = 3,
-          py::arg("max_frags_per_prec") = 12, py::arg("n_threads") = 0);
+          py::arg("max_frags_per_prec") = 12, py::arg("n_threads") = 0, py::arg("decoy_seed") = uint64_t{0});
 
     py::class_<DiaRunIndex>(m, "DiaRunIndex")
         .def("n_strips", [](const DiaRunIndex& r) { return static_cast<int64_t>(r.strips.size()); })

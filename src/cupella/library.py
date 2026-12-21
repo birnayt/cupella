@@ -152,6 +152,7 @@ def load_tsv_library(
     n_decoys_per_target: int = 3,
     max_frags_per_prec: int = 12,
     n_threads: int = 0,
+    decoy_seed: int = 0,
 ) -> SpectralLibrary:
     """Fast deterministic loader for DIA-NN / OpenSWATH / AlphaDIA TSV spectral libraries."""
     from . import _cupella_ext as ext
@@ -159,7 +160,7 @@ def load_tsv_library(
     p = Path(path)
     if not p.is_file():
         raise FileNotFoundError(f"Spectral library not found: {p}")
-    fast = ext.load_tsv_library_mmap(str(p), int(n_decoys_per_target), int(max_frags_per_prec), int(n_threads))
+    fast = ext.load_tsv_library_mmap(str(p), int(n_decoys_per_target), int(max_frags_per_prec), int(n_threads), int(decoy_seed) & 0xFFFFFFFFFFFFFFFF)
     if fast is not None:
         if fast.get("empty", False):
             return SpectralLibrary(0, n_decoys_per_target, np.array([]), np.array([], np.int32), np.array([]),
@@ -369,7 +370,7 @@ def load_tsv_library(
     # Filter out sequences with non-standard AA cleanly (C++ also checks, keep aligned)
     out = ext.expand_library_with_decoys(
         tgt_seq, tgt_pmz, tgt_z, tgt_irt, foff, fmz, fint, ftype, fnum, fz,
-        int(n_decoys_per_target), int(n_threads),
+        int(n_decoys_per_target), int(n_threads), int(decoy_seed) & 0xFFFFFFFFFFFFFFFF,
     )
     oidx = out["orig_tgt_idx"].tolist()
     dr_l = out["decoy_rank"].tolist()

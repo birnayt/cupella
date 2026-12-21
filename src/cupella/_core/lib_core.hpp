@@ -433,7 +433,8 @@ inline BuiltDecoyLib expand_library_with_decoys(
     const int16_t* tgt_fnum,
     const uint8_t* tgt_fz,
     int n_decoys_per_target,
-    int n_threads = 0
+    int n_threads = 0,
+    uint64_t decoy_seed = 0ULL
 ) {
     using namespace detail_lib;
     const int64_t n_tgt = static_cast<int64_t>(tgt_seq.size());
@@ -636,7 +637,7 @@ inline BuiltDecoyLib expand_library_with_decoys(
         }
 
         std::string seq_il = normalize_il(seq);
-        uint64_t rng = fnv1a_64(seq_il) ^ 0xA5A55A5A12345678ULL;
+        uint64_t rng = fnv1a_64(seq_il) ^ 0xA5A55A5A12345678ULL ^ decoy_seed;
         constexpr double INV_2_53 = 1.0 / 9007199254740992.0;
         const double u1 = static_cast<double>(splitmix64(rng) >> 11) * INV_2_53;
         const double u2 = static_cast<double>(splitmix64(rng) >> 11) * INV_2_53;
