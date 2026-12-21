@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+import math
 import warnings
 from typing import Any
 
@@ -190,6 +191,12 @@ def interference_weighted_precursor_quant(
     gamma_miss = 0.25
     c_neg = 0.50
     cap_mult = 4.0
+    eta_clamp = 500.0
+    u_sat_max = float(np.finfo(np.float64).max) / cap_mult
+
+    # Preserve bit-exact parity with v0.3.0 on normal u and avoid cap_mult / u overflow on subnormals.
+    def _sat_rel(u: float) -> float:
+        return cap_mult if u > u_sat_max else (u * cap_mult) / (u + cap_mult)
 
     with np.errstate(divide="ignore", invalid="ignore"):
         L = np.where(obs, np.log2(F), np.nan)
@@ -208,12 +215,16 @@ def interference_weighted_precursor_quant(
         rm = float(np.median(fv))
         row_med[r] = rm
         if rm > 0.0:
-            s = fv / rm
-            w_r = np.where(
-                s > delta,
-                1.0 / (1.0 + (delta / np.maximum(s, 1e-300)) ** 2),
-                (s * s) / (s * s + delta * delta),
-            )
+            with np.errstate(over="ignore"):
+                s = fv / rm
+            hi = s > delta
+            w_r = np.empty_like(s)
+            if hi.any():
+                w_r[hi] = 1.0 / (1.0 + (delta / s[hi]) ** 2)
+            lo = ~hi
+            if lo.any():
+                s_lo2 = s[lo] * s[lo]
+                w_r[lo] = s_lo2 / (s_lo2 + delta * delta)
             w_snr[r, m_r] = w_r
             row_neff[r] = float(np.sum(w_r))
 
@@ -254,14 +265,14 @@ def interference_weighted_precursor_quant(
 
         # Stage-1 overflow-safe saturated run log2 scale prior
         log_prior = np.zeros(k, dtype=np.float64)
-        for i, ri in enumerate(comp):
-            rm = row_med[ri]
-            s_sat_rel = 0.0
-            for f in range(n_frags):
-                if obs[ri, f]:
-                    u = F[ri, f] / rm
-                    s_sat_rel += (u * cap_mult) / (u + cap_mult)
-            log_prior[i] = float(np.log2(rm) + np.log2(max(s_sat_rel, 1e-300)))
+        with np.errstate(over="ignore"):
+            for i, ri in enumerate(comp):
+                rm = row_med[ri]
+                s_sat_rel = 0.0
+                for f in range(n_frags):
+                    if obs[ri, f]:
+                        s_sat_rel += _sat_rel(F[ri, f] / rm)
+                log_prior[i] = float(np.log2(rm) + np.log2(max(s_sat_rel, 1e-300)))
 
         # Stage 1: Pairwise SNR-weighted median Laplacian
         lap = np.zeros((k, k), dtype=np.float64)
@@ -317,24 +328,54 @@ def interference_weighted_precursor_quant(
             scale = 0.5
 
         # Fixed interference-cleaned log2 run scale prior computed once from Stage-1 fit
-        for i, ri in enumerate(comp):
-            rm = row_med[ri]
-            log2_rm = float(np.log2(rm))
-            s_cln_rel = 0.0
-            for f in range(n_frags):
-                if not obs[ri, f]:
-                    continue
-                u = F[ri, f] / rm
-                fi = int(f_to_act[f])
-                if fi >= 0:
-                    eta = float(beta[i] + alpha[fi])
-                    z = (float(L[ri, f]) - eta) / scale
-                    wr = (1.0 / (1.0 + z * z)) if z > 0.0 else 1.0
-                    eta_rel = float(np.exp2(np.clip(eta - log2_rm, -500.0, 500.0)))
-                    s_cln_rel += wr * u + (1.0 - wr) * eta_rel
+        with np.errstate(over="ignore"):
+            for i, ri in enumerate(comp):
+                rm = row_med[ri]
+                log2_rm = float(np.log2(rm))
+                s_cln_rel = 0.0
+                needs_log = False
+                for f in range(n_frags):
+                    if not obs[ri, f]:
+                        continue
+                    u = F[ri, f] / rm
+                    fi = int(f_to_act[f])
+                    if fi >= 0:
+                        eta = float(beta[i] + alpha[fi])
+                        d_eta = eta - log2_rm
+                        if abs(d_eta) > eta_clamp:
+                            needs_log = True
+                        z = (float(L[ri, f]) - eta) / scale
+                        wr = (1.0 / (1.0 + z * z)) if z > 0.0 else 1.0
+                        eta_rel = float(np.exp2(np.clip(d_eta, -eta_clamp, eta_clamp)))
+                        s_cln_rel += wr * u + (1.0 - wr) * eta_rel
+                    else:
+                        s_cln_rel += _sat_rel(u)
+                # Route overflow and |eta - log2_rm| > eta_clamp to unclamped log2sumexp; keep NaN propagating.
+                if math.isinf(s_cln_rel) or (needs_log and not math.isnan(s_cln_rel)):
+                    # Unclamped log2-space summation avoids overflow and magic clamps across the full double range.
+                    log_terms: list[float] = []
+                    for f in range(n_frags):
+                        if not obs[ri, f]:
+                            continue
+                        fi = int(f_to_act[f])
+                        if fi >= 0:
+                            eta = float(beta[i] + alpha[fi])
+                            z = (float(L[ri, f]) - eta) / scale
+                            wr = (1.0 / (1.0 + z * z)) if z > 0.0 else 1.0
+                            if wr > 0.0:
+                                log_terms.append(math.log2(wr) + (float(L[ri, f]) - log2_rm))
+                            omw = 1.0 - wr
+                            if omw > 0.0:
+                                log_terms.append(math.log2(omw) + (eta - log2_rm))
+                        else:
+                            sr = _sat_rel(F[ri, f] / rm)
+                            if sr > 0.0:
+                                log_terms.append(math.log2(sr))
+                    log2_floor = math.log2(1e-300)
+                    log2_s = max(_log2sumexp(np.asarray(log_terms, dtype=np.float64)), log2_floor) if log_terms else log2_floor
+                    log_prior[i] = float(log2_rm + log2_s)
                 else:
-                    s_cln_rel += (u * cap_mult) / (u + cap_mult)
-            log_prior[i] = float(log2_rm + np.log2(max(s_cln_rel, 1e-300)))
+                    log_prior[i] = float(log2_rm + np.log2(max(s_cln_rel, 1e-300)))
 
         # Stage 2: Asymmetric Cauchy residual-weighted pairwise Laplacian refinement
         lap.fill(0.0)
@@ -345,9 +386,11 @@ def interference_weighted_precursor_quant(
                 rj = comp[j]
                 ws = 0.0
                 num = 0.0
+                has_shared = False
                 for fi, f in enumerate(act_f.tolist()):
                     if not (obs[ri, f] and obs[rj, f]):
                         continue
+                    has_shared = True
                     zi = (float(L[ri, f]) - beta[i] - alpha[fi]) / scale
                     zj = (float(L[rj, f]) - beta[j] - alpha[fi]) / scale
                     wi = (1.0 / (1.0 + zi * zi) if zi > 0.0 else 1.0 / (1.0 + c_neg * zi * zi)) * w_snr[ri, f]
@@ -355,12 +398,18 @@ def interference_weighted_precursor_quant(
                     wp = wi * wj
                     ws += wp
                     num += wp * (float(L[ri, f]) - float(L[rj, f]))
-                if ws <= 0.0:
+                if not has_shared:
                     continue
                 denom = max(1.0, max(row_neff[ri], row_neff[rj]))
-                le = gamma_miss * max(0.0, denom - ws)
+                gap = denom - ws
+                le = (gamma_miss * gap) if gap > 0.0 else (math.nan if math.isnan(gap) else 0.0)
                 r_pr = log_prior[i] - log_prior[j]
-                rij = ((num + le * r_pr) / (ws + le)) if le > 0.0 else (num / ws)
+                if ws > 0.0:
+                    rij = ((num + le * r_pr) / (ws + le)) if le > 0.0 else (num / ws)
+                elif ws == 0.0 and le > 0.0:
+                    rij = r_pr
+                else:
+                    rij = math.nan
                 wij = float(np.sqrt(ws + le))
                 lap[i, i] += wij
                 lap[j, j] += wij
