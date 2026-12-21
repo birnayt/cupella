@@ -70,7 +70,6 @@ def _extract_non_site_det_cuts(
         um = bm if b_unmod else ym
         mm = ym if b_unmod else bm
         cut_ch: list[tuple[int, float]] = []
-        any_hit = False
         for fz in range(1, max_fz + 1):
             inv_fz = 1.0 / float(fz)
             zp = float(fz) * _MASS_PROTON
@@ -92,10 +91,9 @@ def _extract_non_site_det_cuts(
                 hit = (j < mz.size and abs(float(mz[j]) - sh) <= tol) or (
                     j > 0 and abs(float(mz[j - 1]) - sh) <= tol
                 )
-                if hit:
-                    any_hit = True
                 cut_ch.append((base + ci, 1.0 if hit else 0.0))
-        if any_hit and len(cut_ch) >= 2:
+        # Include all in-range cuts (conditioning on any_hit creates truncated-Bernoulli negative correlation).
+        if len(cut_ch) >= 2:
             cuts.append(cut_ch)
     if not cuts:
         return None

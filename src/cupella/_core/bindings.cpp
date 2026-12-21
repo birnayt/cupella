@@ -340,7 +340,7 @@ static py::dict dia_hits_to_packed_dict(const std::vector<DiaPeakHit>& hits, dou
     return d;
 }
 
-static py::dict packed_chunks_to_dict(const std::vector<PackedDiaHits>& chunks, int n_threads) {
+static py::dict packed_chunks_to_dict(std::vector<PackedDiaHits>& chunks, int n_threads) {
     const size_t ns = chunks.size();
     std::vector<size_t> off(ns + 1, 0);
     for (size_t i = 0; i < ns; ++i) off[i + 1] = off[i] + chunks[i].n;
@@ -379,7 +379,7 @@ static py::dict packed_chunks_to_dict(const std::vector<PackedDiaHits>& chunks, 
 #endif
         for (int64_t ii = 0; ii < static_cast<int64_t>(ns); ++ii) {
             size_t i = static_cast<size_t>(ii);
-            const auto& c = chunks[i];
+            auto& c = chunks[i];
             if (c.n == 0) continue;
             size_t o = off[i];
             std::memcpy(p_pi + o, c.prec_idx.data(), c.n * sizeof(int32_t));
@@ -396,6 +396,8 @@ static py::dict packed_chunks_to_dict(const std::vector<PackedDiaHits>& chunks, 
             std::memcpy(p_xa + o, c.xic_area.data(), c.n * sizeof(float));
             std::memcpy(p_fa + o * 12, c.frag_areas.data(), c.n * 12 * sizeof(float));
             std::memcpy(p_X + o * nf_col, c.X_base.data(), c.n * nf_col * sizeof(float));
+            // Offsets are fixed; this worker has finished the only read of its chunk.
+            c = PackedDiaHits{};
         }
     }
     py::dict d;

@@ -5,6 +5,15 @@ All notable changes to CUPELLA are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-21
+
+### Added / Changed
+- **Merged community PRs preserved over `v0.3.1`:** PR #12 (`@kvnloo`, strict `run_id` string coercion and validation in `_normalize_design`/`_attach_design`) and PR #13 (`@birnayt`, zero-diff elimination of the unused `X_nl_tr` early-stopping matrix in `_dia_group_cv_rescore_and_pick`, superseding the draft `del X_nl_tr` line).
+- **Paged DIA storage & lifetime shortening (lower peak memory):** Explicit outer-page-loop (`schedule(dynamic, 1)`) 64-precursor paged hit storage in `score_dia_strip_cached` (`n_prec <= 0` guard, single-page serial move), immediate `PackedDiaHits` release in `packed_chunks_to_dict`, streaming `_join_dia_winners`, and eliminating the unused full `X_nl_tr` early-stopping allocation (PR #13 by `@birnayt`). Cuts paired `cupella.search()` `VmHWM` by **9.2%–31.5%** across 5 paired sets (up to 31.5% on Exploris 4-run) (Exploris 4-run `35.31 -> 24.19 GiB`, SWATH `31.35 -> 21.57 GiB`, HeLa 2h `28.03 -> 19.95 GiB`, Mouse `21.30 -> 19.25 GiB`). Claimed strictly for lower peak memory.
+- **Iso-budget inner-OOF speedup (`S1`):** Updated inner-OOF HGB from `lr = 0.10, _best_it // 2` to iso-budget `lr = 0.20, _best_it // 4` (keeping full `lr = 0.05, cap = 600` outer-fold final model and `max_fit_neg = 0`). Cuts DIA wall time (Exploris 4-run `2,673 -> 1,621 s`, Mouse `778 -> 578 s`, HeLa 2h `719 -> 598 s`, SWATH `968 -> 676 s`, HYE Gamma `1,135 -> 935 s`), tightens 5-seed fold+HGB SD `55.40 -> 22.84`, and beats 0.3.1 on all 3 Orbitrap open-tier DIA sets (`Exploris 56,385`, `Mouse 69,880`, `HeLa 2h 66,308`).
+- **Unbiased Godambe PTM sandwich:** Removed the `if any_hit` filter from `_extract_non_site_det_cuts` (`src/cupella/ptm.py:96`), eliminating truncated-Bernoulli negative correlation and `beta_0 = 1.0` upper-bound clamping across all 12 tested runs (unmodified *E. coli* `1.000 -> 0.754`; phospho pools `0.43–0.57`). Reduces false calls on 5/7 internal PTM slices; under `--mod Phospho@STY` alone (no `pAla`), open-tier sites move `196/4 -> 170/4` (still above 0.2.0's `155`) while unmodified *E. coli* false calls drop `6 -> 5` (1%) and `9 -> 8` (5%).
+- **Tests & docs:** Extended `tests/test_dia_storage.py` (36,000-row parallel chunk release, `top_p in (0,1,3,5)`, `n_prec == 0`, `run_nnls=True`), added `test_inner_oof_gid_disjointness_guard` and `test_godambe_unconditional_sandwich_and_extract` (120 tests total), added Quick Start `is_target & (spectrum_q <= 0.01)` filtering snippet, added the 3 Orbitrap open-tier protein-group counts and `MiB`/`MB` clarification to README Table 6, and switched never-run DIA null to strict `PYRFU` (34,756 precs, 0/0/0).
+
 ## [0.3.1] - 2026-12-21
 
 ### Added

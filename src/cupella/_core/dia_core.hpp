@@ -9,6 +9,8 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <new>
+#include <utility>
 #include <vector>
 #include <unordered_map>
 #ifdef _OPENMP
@@ -609,7 +611,7 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
     bool direct_global_arrays = false
 ) {
     const int64_t n_win_scans = sd.n_win_scans;
-    if (n_win_scans < 3 || n_prec == 0 || top_p <= 0) return {};
+    if (n_win_scans < 3 || n_prec <= 0 || top_p <= 0) return {};
     constexpr double PI = 3.14159265358979323846;
     constexpr int N_BINS = DiaStripCache::N_RHO_BINS;
     constexpr double BIN_W = DiaStripCache::RHO_BIN_W;
@@ -658,13 +660,31 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
     const double mix_raw = std::clamp(raw_pick_mix, 0.0, 1.0);
     const int max_hits_per_prec = top_p;
 
-    std::vector<std::vector<DiaPeakHit>> per_prec(static_cast<size_t>(n_prec));
-
 #ifdef _OPENMP
-    int nt = n_threads > 0 ? n_threads : omp_get_max_threads();
-    #pragma omp parallel num_threads(nt) if(nt > 1)
+    const int nt = n_threads > 0 ? n_threads : omp_get_max_threads();
 #else
     (void)n_threads;
+    constexpr int nt = 1;
+#endif
+    // Explicit outer page loop guarantees single writer per page and ascending in-page order
+    // under every OpenMP runtime. Serial extraction forms one page moved directly to NNLS.
+    const int64_t page_width = nt > 1 ? 64 : n_prec;
+    const int64_t n_pages = 1 + (n_prec - 1) / page_width;
+    std::vector<std::vector<DiaPeakHit>> pages(static_cast<size_t>(n_pages));
+    const size_t max_rows = static_cast<size_t>(std::min<int64_t>(top_p, n_win_scans));
+    for (int64_t page = 0; page < n_pages; ++page) {
+        auto& rows = pages[static_cast<size_t>(page)];
+        const auto count = static_cast<size_t>(std::min(page_width, n_prec - page * page_width));
+        if (max_rows <= rows.max_size() / count) {
+            try {
+                rows.reserve(count * max_rows);
+            } catch (const std::bad_alloc&) {
+                // Capacity hint only: a sparse page can still grow on demand.
+            }
+        }
+    }
+#ifdef _OPENMP
+    #pragma omp parallel num_threads(nt) if(nt > 1)
 #endif
     {
         // Thread-local epoch-stamped scratch (zero heap allocs inside hot loop!)
@@ -747,9 +767,13 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
         };
 
 #ifdef _OPENMP
-        #pragma omp for schedule(dynamic, 64)
+        #pragma omp for schedule(dynamic, 1)
 #endif
-        for (int64_t pi = 0; pi < n_prec; ++pi) {
+        for (int64_t page = 0; page < n_pages; ++page) {
+            auto& page_rows = pages[static_cast<size_t>(page)];
+            const int64_t pi_lo = page * page_width;
+            const int64_t pi_hi = std::min(n_prec, pi_lo + page_width);
+            for (int64_t pi = pi_lo; pi < pi_hi; ++pi) {
             const int64_t ai = direct_global_arrays ? static_cast<int64_t>(prec_global_idx[pi]) : pi;
             const int64_t fo = frag_offsets[ai];
             const int64_t fe = frag_offsets[ai + 1];
@@ -1171,7 +1195,7 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
             }
 
             // Score each chosen apex using a tiny local dense patch [w0_pad, w1_pad)
-            auto& out_vec = per_prec[static_cast<size_t>(pi)];
+            // Note: page_rows is shared across this page (up to 64 precursors); only push_back.
             for (size_t pk_i = 0; pk_i < n_score_peaks; ++pk_i) {
                 if (pk_i < 16 && !cand_keep[pk_i]) continue;
                 const int32_t tc = chosen[pk_i];
@@ -2065,16 +2089,24 @@ inline std::vector<DiaPeakHit> score_dia_strip_cached(
                 for (int64_t f = 0; f < std::min<int64_t>(nf, 12); ++f) {
                     h.frag_areas[f] = static_cast<float>((tot_dem > 0.0) ? f_area_dem[static_cast<size_t>(f)] : f_area_raw[static_cast<size_t>(f)]);
                 }
-                out_vec.push_back(h);
+                page_rows.push_back(h);
+            }
             }
         }
     }
 
-    size_t total = 0;
-    for (const auto& v : per_prec) total += v.size();
     std::vector<DiaPeakHit> out;
-    out.reserve(total);
-    for (const auto& v : per_prec) out.insert(out.end(), v.begin(), v.end());
+    if (n_pages == 1) {
+        out = std::move(pages.front());
+    } else {
+        size_t total = 0;
+        for (const auto& rows : pages) total += rows.size();
+        out.reserve(total);
+        for (auto& rows : pages) {
+            out.insert(out.end(), rows.begin(), rows.end());
+            std::vector<DiaPeakHit>().swap(rows);
+        }
+    }
 
     // Joint chimeric NNLS fragment deconvolution (Lawson-Hanson) over co-eluting fragment-sharing peaks.
     // Strictly blind to target/decoy labels; excludes same pair_id to preserve exact Multi-Knockoff+ symmetry.

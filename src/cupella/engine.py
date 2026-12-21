@@ -1827,7 +1827,7 @@ def _dia_group_cv_rescore_and_pick(
                         _salt_f = np.uint64(0x9E3779B97F4A7C15 ^ (0x517CC1B727220A95 + np.uint64(f)))
                         _tr_h_map = ((gid_src[tr_idx].astype(np.uint64) * _salt_f) >> np.uint64(33)) & np.uint64(1)
                         _tr_oof_sc = np.full(tr_idx.size, -1e9, dtype=np.float64)
-                        _in_iters = max(100, _best_it // 2)
+                        _in_iters = max(100, _best_it // 4)
                         _oof_rounds_done = 0
                         for _hit in range(1, 5):
                             _in_ok = True
@@ -1853,7 +1853,7 @@ def _dia_group_cv_rescore_and_pick(
                                 _clf_in = _hgb_cls(
                                     max_iter=_in_iters,
                                     max_depth=5,
-                                    learning_rate=0.10,
+                                    learning_rate=0.20,
                                     min_samples_leaf=40,
                                     l2_regularization=10.0,
                                     early_stopping=False,
@@ -2432,6 +2432,26 @@ def _run_dia_symmetric_mbr(
 
 
 
+def _join_dia_winners(parts: list[dict[str, np.ndarray]]) -> dict[str, np.ndarray]:
+    """Consume private winner arrays in run order; never retain two complete matrices."""
+    if len(parts) == 1:
+        return parts[0]
+    n = sum(len(part["prec_idx"]) for part in parts)
+    out: dict[str, np.ndarray] = {}
+    for name in tuple(parts[0]):
+        dtype = np.result_type(*(part[name].dtype for part in parts))
+        column = np.empty((n, *parts[0][name].shape[1:]), dtype=dtype)
+        offset = 0
+        for part in parts:
+            rows = part.pop(name)
+            end = offset + len(rows)
+            column[offset:end] = rows
+            offset = end
+            del rows
+        out[name] = column
+    return out
+
+
 def _search_dia_pipeline(
     paths: list[Path],
     fasta_path: Path | None,
@@ -2482,16 +2502,19 @@ def _search_dia_pipeline(
                 if kp > 0:
                     pair_phos_info[pid_v] = (kp, fp_l, fm_l, hc_v)
         pair_cv_gid = sequence_cv_group_ids(pair_il)
+        del t_pids, t_pos
     pair_rt_feats = ext.compute_pair_rt_features(pair_seqs, pair_charge, pair_irt) if n_pairs_u > 0 else np.zeros((0, 26), dtype=np.float64)
     has_distinct_decoy_irt = bool(library.n_prec > 0 and np.any(library.irt != pair_irt[library.pair_id]))
     prec_rt_feats = ext.compute_pair_rt_features(library.pep_seq, library.charge, library.irt) if has_distinct_decoy_irt else None
     use_xby_all = pair_use_xby[library.pair_id] if library.n_prec > 0 else np.empty(0, dtype=np.uint8)
+    del pair_charge, pair_il, pair_use_xby, t_pmz_arr
     if library.n_prec > 0:
         seq_buf_all = "".join(library.pep_seq).encode("ascii", errors="replace")
         seq_lens = np.fromiter((len(s) for s in library.pep_seq), dtype=np.int32, count=library.n_prec)
         seq_off_all = np.empty(library.n_prec + 1, dtype=np.int32)
         seq_off_all[0] = 0
         np.cumsum(seq_lens, out=seq_off_all[1:])
+        del seq_lens
     else:
         seq_buf_all = b""
         seq_off_all = np.zeros(1, dtype=np.int32)
@@ -2609,6 +2632,8 @@ def _search_dia_pipeline(
                 u_w, st_w, cnt_w = np.unique(sv_s, return_index=True, return_counts=True)
                 for wi, st, cnt in zip(u_w.tolist(), st_w.tolist(), cnt_w.tolist()):
                     win_precs[wi] = vp_s[st : st + cnt]
+                del sv, ord_v, sv_s, vp_s
+            del valid_mask, valid_p, pair_cnt, sidx_p
 
         run_idx_cpp = ext.build_dia_run_index(
             run, ms1_scans, [s[2] for s in strips], [s[3] for s in strips], n_threads
@@ -2618,6 +2643,7 @@ def _search_dia_pipeline(
         strip_prec_off[0] = 0
         np.cumsum(sp_lens, out=strip_prec_off[1:])
         strip_prec_ids = np.concatenate(win_precs) if int(strip_prec_off[-1]) > 0 else np.empty(0, dtype=np.int32)
+        del win_precs
         lib_pmz_c = np.ascontiguousarray(library.precursor_mz, dtype=np.float64)
         lib_z_c = np.ascontiguousarray(library.charge, dtype=np.int32)
         lib_foff_c = np.ascontiguousarray(library.frag_offsets, dtype=np.int64)
@@ -2717,10 +2743,12 @@ def _search_dia_pipeline(
                     rlo_all_c, rhi_all_c = rt_mod.window_pairs(library.irt, prec_rt_feats, n_sigma=n_sig_rt)
                     rlo_c = np.where(cal_mask, rlo_all_c, rt_max_v + 1.0).astype(np.float32)
                     rhi_c = np.where(cal_mask, rhi_all_c, rt_min_v - 1.0).astype(np.float32)
+                    del rlo_all_c, rhi_all_c
                 else:
                     p_rlo_c, p_rhi_c = rt_mod.window_pairs(pair_irt, pair_rt_feats, n_sigma=n_sig_rt)
                     rlo_c = np.where(cal_mask, p_rlo_c[library.pair_id], rt_max_v + 1.0).astype(np.float32)
                     rhi_c = np.where(cal_mask, p_rhi_c[library.pair_id], rt_min_v - 1.0).astype(np.float32)
+                    del p_rlo_c, p_rhi_c
             else:
                 rlo_c = np.where(cal_mask, rt_min_v, rt_max_v + 1.0).astype(np.float32)
                 rhi_c = np.where(cal_mask, rt_max_v, rt_min_v - 1.0).astype(np.float32)
@@ -2737,6 +2765,7 @@ def _search_dia_pipeline(
                 t_m2, s_m2, t_m1, s_m1, sig_u, ms1_su = def_ms2, 0.0, def_ms1, 0.0, def_sig, 5.0
             hc = _run_pass(t_m2, s_m2, t_m1, s_m1, sig_u, rlo_c, rhi_c, 3,
                            raw_pick_mix=0.25, do_xby=False, run_nnls=False, ms1_sig_p=ms1_su)
+            del cal_mask, rlo_c, rhi_c
             if not hc:
                 cal_rounds_info.append(0)
                 continue
@@ -2752,6 +2781,7 @@ def _search_dia_pipeline(
                     up_c, inv_c = np.unique(pid_c1, return_inverse=True)
                     pr_c = rt_mod.predict_pairs(pair_irt[up_c], pair_rt_feats[up_c])
                 rt_z_c1 = np.abs(hc["rt_apex"].astype(np.float64) - pr_c[inv_c]) / max(0.1, rt_mod.sigma_rt)
+                del pr_c, inv_c, up_c
             _slog: dict = {}
             anch_c = _fast_pass1_oof_anchors(hc, feat_names, ist_c1, pid_c1, pidx_c1, m, n_threads,
                                              rt_z1=rt_z_c1, shift_invariant=(sh_inv or n_anch < 20), seed_log=_slog)
@@ -2762,6 +2792,7 @@ def _search_dia_pipeline(
                 n_anch = na_c
                 _update_cal(hc, anch_c, sig_u, s_m2, s_m1, t_m2)
             del hc
+            del anch_c, pidx_c1, pid_c1, ist_c1, rt_z_c1
 
         # Pass 2: calibrated RT window, complementary b/y scoring, & RT-adjusted chimeric NNLS + competition (top 3 peaks)
         if n_pairs_u > 0:
@@ -2777,9 +2808,11 @@ def _search_dia_pipeline(
                 p_rlo, p_rhi = rt_mod.window_pairs(pair_irt, pair_rt_feats, n_sigma=5.0)
                 rt_lo_2 = p_rlo[library.pair_id]
                 rt_hi_2 = p_rhi[library.pair_id]
+                del p_rlo, p_rhi
                 if rt_mod.valid:
                     p_pred = rt_mod.predict_pairs(pair_irt, pair_rt_feats).astype(np.float32)
                     pred_rt_2 = p_pred[library.pair_id]
+                    del p_pred
                     rt_sig_2 = float(rt_mod.sigma_rt)
                 else:
                     pred_rt_2 = None
@@ -2795,6 +2828,7 @@ def _search_dia_pipeline(
                        raw_pick_mix=0.25, do_xby=True, run_nnls=True,
                        pred_rt_all=pred_rt_2, rt_sigma_p=rt_sig_2, ms1_sig_p=ms1_sig, ms2_sig_p=ms2_sig)
         t_extract = time.perf_counter() - t_p2
+        del rt_lo_2, rt_hi_2
 
         n_peaks_r = int(h2["prec_idx"].size) if h2 else 0
         win_part_r: dict[str, np.ndarray] | None = None
@@ -2811,6 +2845,7 @@ def _search_dia_pipeline(
             else:
                 rt_z2 = np.zeros(n_peaks_r, dtype=np.float64)
             base_s2 = h2["rank_score"] - 1.5 * np.minimum(rt_z2, 12.0)
+            del pred_rt_2
             ek2 = pidx2.astype(np.int64)
             _fidx2 = {nm: i for i, nm in enumerate(feat_names)}
             _icc2 = _fidx2.get("lib_cos_coel", -1)
@@ -2842,6 +2877,7 @@ def _search_dia_pipeline(
                 contiguous_entities=True, max_fit_neg=0,
                 alt_base_score=_sc_coel2, alt_delta_rank_peak=_drp_coel2,
             )
+            del cv_gid2, pid2, dr2, ek2, ist2, rt2, fw2, rt_z2, ridx2, _sc_coel2, _drp_coel2
             # Keep only the single winning peak per precursor for this run (frees rejected peaks immediately!)
             win_part_r = {
                 "prec_idx": pidx2[chosen_r],
@@ -2864,6 +2900,7 @@ def _search_dia_pipeline(
                 "frag_areas": h2["frag_areas"][chosen_r],
             }
             del h2, base_s2, drp2
+            del chosen_r, pidx2, sc_r, rtz_r
 
         elapsed_r = time.perf_counter() - tr0
         strip_dts = [float(np.median(np.diff(rts[w_sc]))) for _, _, w_sc, _ in strips if w_sc.size > 1]
@@ -2972,6 +3009,7 @@ def _search_dia_pipeline(
             ),
         })
         del run, run_idx_cpp
+        del strip_prec_ids
 
     # Order runs strictly by spectrum-content fingerprint (filename only breaks byte-identical ties)
     dia_runs.sort(key=lambda r: (r["fp"], r["name"], r["path_str"]))
@@ -2994,7 +3032,7 @@ def _search_dia_pipeline(
         run_strip_lo.append(rec_r["s_lo"])
         if rec_r["rdiag"] is not None:
             res_diags_all.append(rec_r["rdiag"])
-        wp_r = rec_r["win"]
+        wp_r = rec_r.pop("win")
         if wp_r is not None:
             wp_r["run_idx"].fill(np.int32(canon_ri))
             win_parts.append(wp_r)
@@ -3009,7 +3047,7 @@ def _search_dia_pipeline(
     if not win_parts:
         return _empty_result("dia", run_meta_rows, {"calibration": cal_diags}, design=design)
 
-    win_d = win_parts[0] if len(win_parts) == 1 else {k: np.concatenate([wp[k] for wp in win_parts], axis=0) for k in win_parts[0].keys()}
+    win_d = _join_dia_winners(win_parts)
     del win_parts
     pidx_c = win_d["prec_idx"]
     ridx_c = win_d["run_idx"]
@@ -3041,6 +3079,7 @@ def _search_dia_pipeline(
             library, pair_cv_gid, seq_buf_all, seq_off_all, use_xby_all,
             n_pairs_u, m, n_threads, q_run=run_prec_q,
         )
+        del pid_i64, mr
     for rec_r in dia_runs:
         rec_r["strips"] = None
         rec_r["ms1_scans"] = None
@@ -3116,6 +3155,7 @@ def _search_dia_pipeline(
     precs_dict["peptide_q"] = pep_q
 
     pb_idx = np.flatnonzero(pep_best_m)
+    del pep_best_m
     prot_rows, pep_to_pg = picked_protein_group_fdr(
         global_scores[pb_idx],
         ist_c[pb_idx],
@@ -3154,11 +3194,13 @@ def _search_dia_pipeline(
     pa_mseq = _build_pa_large_str(library.mod_seq)
     pa_prot = _build_pa_large_str(prot_lib)
     pa_pg = _build_pa_large_str(pg_table)
+    del pep_to_pg, pg_table
     precs_dict["sequence"] = _take_str_series(pa_pseq, pidx_c)
     precs_dict["mod_sequence"] = _take_str_series(pa_mseq, pidx_c)
     precs_dict["proteins"] = _take_str_series(pa_prot, pidx_c)
     precs_dict["protein_group"] = _take_str_series(pa_pg, pep_entity)
     precs_dict["protein_q"] = pg_q_table[pep_entity]
+    del pg_q_table
 
     precs = pd.DataFrame(precs_dict, copy=False)
     pb_ord = pb_idx[np.lexsort((-rescored[pb_idx], pep_q[pb_idx]))]
