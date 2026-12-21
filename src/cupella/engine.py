@@ -1747,18 +1747,11 @@ def _dia_group_cv_rescore_and_pick(
 
                 neg_nl = neg_idx if max_fit_neg <= 0 else neg_idx[:: max(1, neg_idx.size // max_fit_neg)]
                 neg_stat_m = neg_idx[:: max(1, neg_idx.size // 200000)]
-                nl_all = np.concatenate((pos_idx, neg_nl)).astype(np.int32)
-                nl_y = np.empty(nl_all.size, dtype=np.float32)
-                nl_y[: pos_idx.size] = 1.0
-                nl_y[pos_idx.size :] = 0.0
 
                 if _hgb_cls is not None:
                     # Fit strictly on outer training fold with deterministic I/L-grouped paired-SE early
                     # stopping (zero outer leakage; early_stopping=False inside sklearn keeps deterministic
                     # fixed-binning parity across thread counts and input orderings).
-                    X_nl_tr = np.empty((nl_all.size, d_base + d_dyn), dtype=np.float32)
-                    X_nl_tr[:, :d_base] = X_f32[nl_all]
-                    X_nl_tr[:, d_base:] = X_dyn[nl_all]
                     from contextlib import nullcontext
                     try:
                         from threadpoolctl import threadpool_limits as _tp_lim  # type: ignore
@@ -1766,16 +1759,15 @@ def _dia_group_cv_rescore_and_pick(
                     except ImportError:
                         _ctx = nullcontext()
                     _n_pos_nl = int(pos_idx.size)
-                    _n_neg_nl = int(nl_all.size - _n_pos_nl)
+                    _n_neg_nl = int(neg_nl.size)
                     _neg_step = max(1, _n_neg_nl // 80000)
-                    _es_loc = np.concatenate((
-                        np.arange(_n_pos_nl, dtype=np.int32),
-                        np.arange(_n_pos_nl, nl_all.size, _neg_step, dtype=np.int32),
-                    ))
-                    _mg_h = gid_src[nl_all[_es_loc]].astype(np.uint64)
+                    _es_idx = np.concatenate((pos_idx, neg_nl[::_neg_step])).astype(np.int32)
+                    _mg_h = gid_src[_es_idx].astype(np.uint64)
                     _iv_h = (((_mg_h * np.uint64(0x94D049BB133111EB)) >> np.uint64(32)) % np.uint64(5)) == np.uint64(0)
                     _it_h = ~_iv_h
-                    _y_es = nl_y[_es_loc]
+                    _y_es = np.empty(_es_idx.size, dtype=np.float32)
+                    _y_es[:_n_pos_nl] = 1.0
+                    _y_es[_n_pos_nl:] = 0.0
                     _use_es = (
                         int(_y_es[_iv_h].sum()) >= 20
                         and int((1.0 - _y_es[_iv_h]).sum()) >= 50
@@ -1784,9 +1776,15 @@ def _dia_group_cv_rescore_and_pick(
                     with _ctx:
                         _best_it = 200
                         if _use_es:
-                            _X_it = np.ascontiguousarray(X_nl_tr[_es_loc[_it_h]])
+                            _it_idx = _es_idx[_it_h]
+                            _X_it = np.empty((_it_idx.size, d_base + d_dyn), dtype=np.float32)
+                            _X_it[:, :d_base] = X_f32[_it_idx]
+                            _X_it[:, d_base:] = X_dyn[_it_idx]
                             _y_it = np.ascontiguousarray(_y_es[_it_h])
-                            _X_iv = np.ascontiguousarray(X_nl_tr[_es_loc[_iv_h]])
+                            _iv_idx = _es_idx[_iv_h]
+                            _X_iv = np.empty((_iv_idx.size, d_base + d_dyn), dtype=np.float32)
+                            _X_iv[:, :d_base] = X_f32[_iv_idx]
+                            _X_iv[:, d_base:] = X_dyn[_iv_idx]
                             _y_iv = np.ascontiguousarray(_y_es[_iv_h])
                             _pos_iv = _y_iv > 0.5
                             _neg_iv = ~_pos_iv
@@ -1926,7 +1924,6 @@ def _dia_group_cv_rescore_and_pick(
                             _fill_dyn(cur_rt_mods, cur_fwhm_meds, target_idx=val_idx, rt_z_buf=rt_z_final, repredict=False)
                         rv_m = _score_hgb_indexed(clf, hgb_trees, X_f32, X_dyn, val_idx, n_threads)
                         rd_m = _score_hgb_indexed(clf, hgb_trees, X_f32, X_dyn, neg_stat_m, n_threads)
-                    del X_nl_tr
                     dm_m = float(np.median(rd_m))
                     dd_m = max(1e-3, 1.4826 * float(np.median(np.abs(rd_m - dm_m))))
                     sc_hgb = (rv_m - dm_m) / dd_m
